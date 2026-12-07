@@ -319,57 +319,52 @@
     opacity: 1;
 }
 /* ═══════════════════════════════════════════════════════════
- *  Summaryception — Connection Settings Styles
+ *  Summarizer Connection
  *  ═══════════════════════════════════════════════════════════ */
 
-.summaryception-connection-section {
-    margin-top: 8px;
+.sc-connection-section {
+    margin-top: 4px;
 }
 
-.summaryception-section-header {
-    display: flex;
-    align-items: center;
-    gap: 6px;
-    font-weight: bold;
-    margin-bottom: 6px;
-    color: var(--SmartThemeBodyColor);
-}
-
-.summaryception-section-header .fa-bolt {
-    color: #f0c040;
-}
-
-.summaryception-help-text {
+.sc-help-text {
     display: block;
     margin-bottom: 10px;
     opacity: 0.7;
     line-height: 1.4;
 }
 
-.summaryception-setting-row {
+.sc-setting-row {
     display: flex;
     flex-direction: column;
     gap: 4px;
     margin-bottom: 8px;
 }
 
-.summaryception-setting-row label {
+.sc-setting-row label {
     font-size: 0.9em;
     font-weight: 600;
     opacity: 0.85;
 }
 
-.summaryception-input-group {
+.sc-setting-row label small {
+    display: block;
+    font-weight: normal;
+    font-size: 0.85em;
+    opacity: 0.75;
+    margin-top: 2px;
+}
+
+.sc-input-group {
     display: flex;
     gap: 4px;
     align-items: center;
 }
 
-.summaryception-input-group select {
+.sc-input-group select {
     flex: 1;
 }
 
-.summaryception-sub-panel {
+.sc-sub-panel {
     padding: 8px 10px;
     margin-bottom: 8px;
     border: 1px solid var(--SmartThemeBorderColor, rgba(255,255,255,0.1));
@@ -377,7 +372,7 @@
     background: rgba(0, 0, 0, 0.1);
 }
 
-.summaryception-note {
+.sc-note {
     display: flex;
     gap: 6px;
     align-items: flex-start;
@@ -386,23 +381,23 @@
     opacity: 0.65;
 }
 
-.summaryception-note .fa-info-circle {
+.sc-note .fa-info-circle {
     margin-top: 2px;
     flex-shrink: 0;
 }
 
-.summaryception-note small {
+.sc-note small {
     line-height: 1.35;
 }
 
-.summaryception-note code {
+.sc-note code {
     font-size: 0.85em;
     padding: 1px 4px;
     border-radius: 3px;
     background: rgba(255, 255, 255, 0.08);
 }
 
-.summaryception-connection-status {
+.sc-connection-status {
     display: flex;
     align-items: center;
     gap: 6px;
@@ -412,15 +407,15 @@
     font-size: 0.85em;
 }
 
-.summaryception-connection-status.success {
+.sc-connection-status.success {
     color: #4caf50;
 }
 
-.summaryception-connection-status.error {
+.sc-connection-status.error {
     color: #f44336;
 }
 
-.summaryception-connection-status.loading {
+.sc-connection-status.loading {
     color: #ff9800;
 }
 
@@ -469,4 +464,29 @@
     display: flex;
     flex-direction: column;
     gap: 6px;
+}
+/* ─── Section Groups ──────────────────────────────────────── */
+
+.sc-settings .sc-overview-title {
+    margin-top: 12px;
+}
+
+.sc-settings .sc-group {
+    margin-top: 8px;
+}
+
+.sc-settings .sc-group > .inline-drawer-content {
+    padding: 8px 4px 4px;
+}
+
+.sc-settings .sc-hint-block {
+    margin: -2px 0 6px;
+}
+
+.sc-settings .sc-indent {
+    margin-left: 22px;
+}
+
+.sc-settings .sc-disabled {
+    opacity: 0.45;
 }

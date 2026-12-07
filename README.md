@@ -232,7 +232,7 @@ Summaryception can use different backends for summarization, independent of your
 
 ## 🗂️ Built-in Tools
 
-- **Layer Stats** — Live view of snippet counts per layer and ghosted message count
+- **Layer Stats** — Always-visible overview of snippet counts per layer and ghosted message count
 - **Injection Preview** — See exactly what gets sent to the LLM
 - **Snippet Browser** — Browse, edit, regenerate, and delete individual snippets across all layers
 - **Export/Import** — Save and restore memory as JSON

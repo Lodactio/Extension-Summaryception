@@ -6,7 +6,10 @@
         </div>
         <div class="inline-drawer-content">
 
-            <!-- ═══ Enable ═══ -->
+            <!-- ═══════════════════════════════════════════════════════════
+                 Everyday controls — always visible
+                 ═══════════════════════════════════════════════════════════ -->
+
             <div class="sc-row">
                 <label class="checkbox_label" for="sc_enabled">
                     <input type="checkbox" id="sc_enabled" />
@@ -14,23 +17,14 @@
                 </label>
             </div>
 
-            <!-- ═══ Pause ═══ -->
             <div class="sc-row">
                 <label class="checkbox_label" for="sc_pause_summarization">
                     <input type="checkbox" id="sc_pause_summarization" />
                     <span>Pause Summarization</span>
-                    <small class="sc-hint">Stop processing new turns while keeping existing summaries injected. Preserves prompt cache hits. Unpause or use Force Summarize to catch up.</small>
                 </label>
+                <small class="sc-hint">Stop processing new turns while keeping existing summaries injected. Preserves prompt cache hits. Unpause or use Force Summarize to catch up.</small>
             </div>
 
-            <!-- ═══ Stop hiding verbatim turns ═══ -->
-            <label class="checkbox_label" for="sc_disable_ghosting">
-                <input type="checkbox" id="sc_disable_ghosting" />
-                <span>Disable Message Hiding</span>
-                <small class="sc-hint">Messages will still be summarized and excluded from LLM context, but won't be visually hidden. Useful for compatibility with other extensions (QVink, MemoryBooks, etc.).</small>
-            </label>
-
-            <!-- ═══ Actions ═══ -->
             <div class="sc-button-row">
                 <button id="sc_force_summarize" class="menu_button">
                     <i class="fa-solid fa-bolt"></i> Force Summarize Now
@@ -38,81 +32,71 @@
                 <button id="sc_stop_summarize" class="menu_button menu_button_danger">
                     <i class="fa-solid fa-stop"></i> Stop
                 </button>
-                <button id="sc_repair" class="menu_button">
-                    <i class="fa-solid fa-wrench"></i> Repair Orphans
-                </button>
             </div>
 
-            <hr class="sc-divider" />
-
-            <!-- ═══ Snippet Browser ═══ -->
-            <h4 class="sc-section-title">🗂️ Snippet Browser</h4>
-            <div id="sc_snippet_browser" class="sc-snippet-browser"></div>
-
-            <hr class="sc-divider" />
-
-            <!-- ═══ Preview ═══ -->
-            <h4 class="sc-section-title">👁️ Injection Preview</h4>
-            <textarea id="sc_preview" class="text_pole sc-textarea sc-preview" rows="6" readonly></textarea>
-            <div class="sc-button-row">
-                <button id="sc_refresh_preview" class="menu_button">
-                    <i class="fa-solid fa-rotate"></i> Refresh
-                </button>
-            </div>
-
-            <div class="sc-button-row">
-                <button id="sc_import" class="menu_button">
-                   <i class="fa-solid fa-download"></i> Import Memory
-                </button>
-                <button id="sc_export" class="menu_button">
-                    <i class="fa-solid fa-upload"></i> Export Memory
-                </button>
-                <button id="sc_clear_memory" class="menu_button menu_button_danger">
-                    <i class="fa-solid fa-trash"></i> Clear Memory
-                </button>
-            </div>
-
-            <hr class="sc-divider" />
-
-            <!-- ═══ Layer Stats ═══ -->
-            <h4 class="sc-section-title">📊 Layer Stats</h4>
+            <h4 class="sc-section-title sc-overview-title">📊 Layer Stats</h4>
             <div id="sc_layer_stats" class="sc-stats-box"></div>
 
-            <hr class="sc-divider" />
-
-            <!-- ═══ Advanced Settings ═══ -->
-            <div class="inline-drawer">
+            <!-- ═══════════════════════════════════════════════════════════
+                 🗂️ Memory — inspect, preview, import/export
+                 ═══════════════════════════════════════════════════════════ -->
+            <div class="inline-drawer sc-group">
                 <div class="inline-drawer-toggle inline-drawer-header">
-                    <b>⚙️ Advanced Settings</b>
+                    <b>🗂️ Memory</b>
                     <div class="inline-drawer-icon fa-solid fa-circle-chevron-down down"></div>
                 </div>
                 <div class="inline-drawer-content">
 
-                    <!-- ═══════════════════════════════════════════════════════════════════
-                         Summarizer Connection Settings
-                         Insert this inside the Advanced Settings inline-drawer-content
-                         ═══════════════════════════════════════════════════════════════════ -->
-                    <div id="summaryception_connection_settings" class="summaryception-connection-section">
-                        <hr class="sysHR">
-                        <div class="summaryception-section-header">
-                            <span class="fa-solid fa-bolt"></span>
-                            <span>Summarizer Connection</span>
-                        </div>
-                        <small class="summaryception-help-text">
+                    <h4 class="sc-section-title">Snippet Browser</h4>
+                    <small class="sc-hint sc-hint-block">Click a snippet to edit it. Snippets are grouped by layer.</small>
+                    <div id="sc_snippet_browser" class="sc-snippet-browser"></div>
+
+                    <hr class="sc-divider" />
+
+                    <h4 class="sc-section-title">Injection Preview</h4>
+                    <small class="sc-hint sc-hint-block">Exactly what gets injected into the prompt.</small>
+                    <textarea id="sc_preview" class="text_pole sc-textarea sc-preview" rows="6" readonly></textarea>
+                    <div class="sc-button-row">
+                        <button id="sc_refresh_preview" class="menu_button">
+                            <i class="fa-solid fa-rotate"></i> Refresh
+                        </button>
+                    </div>
+
+                    <hr class="sc-divider" />
+
+                    <h4 class="sc-section-title">Memory File</h4>
+                    <div class="sc-button-row">
+                        <button id="sc_import" class="menu_button">
+                            <i class="fa-solid fa-download"></i> Import Memory
+                        </button>
+                        <button id="sc_export" class="menu_button">
+                            <i class="fa-solid fa-upload"></i> Export Memory
+                        </button>
+                        <button id="sc_clear_memory" class="menu_button menu_button_danger">
+                            <i class="fa-solid fa-trash"></i> Clear Memory
+                        </button>
+                    </div>
+
+                </div>
+            </div>
+
+            <!-- ═══════════════════════════════════════════════════════════
+                 🔌 Summarizer Connection
+                 ═══════════════════════════════════════════════════════════ -->
+            <div class="inline-drawer sc-group">
+                <div class="inline-drawer-toggle inline-drawer-header">
+                    <b>🔌 Summarizer Connection</b>
+                    <div class="inline-drawer-icon fa-solid fa-circle-chevron-down down"></div>
+                </div>
+                <div class="inline-drawer-content">
+                    <div id="summaryception_connection_settings" class="sc-connection-section">
+                        <small class="sc-help-text">
                             Choose which LLM connection to use for summarization. Use a cheaper/faster model
                             to save costs while keeping your main API for RP.
                         </small>
 
-                        <div class="summaryception-setting-row">
-                            <label for="sc_summarizer_response_length">
-                                <span>Summarizer Response Length</span>
-                                <small>Override max response tokens for summarizer calls (Default/Profile modes). 0 = use your preset's value. If you get "max_tokens > 4096 must have stream=true" errors, set to 4096. For reasoning models, ensure this is high enough for thinking + output.</small>
-                            </label>
-                            <input id="sc_summarizer_response_length" type="number" class="text_pole" min="0" step="100" value="0" placeholder="0 = use preset default" />
-                        </div>
-
                         <!-- Connection Source Selector -->
-                        <div class="summaryception-setting-row">
+                        <div class="sc-setting-row">
                             <label for="summaryception_connection_source">
                                 <span>Connection Source</span>
                             </label>
@@ -125,8 +109,8 @@
                         </div>
 
                         <!-- ── Connection Profile Sub-panel ── -->
-                        <div id="summaryception_profile_settings" class="summaryception-sub-panel" style="display: none;">
-                            <div class="summaryception-setting-row">
+                        <div id="summaryception_profile_settings" class="sc-sub-panel" style="display: none;">
+                            <div class="sc-setting-row">
                                 <label for="summaryception_connection_profile">
                                     <span>Connection Profile</span>
                                 </label>
@@ -134,7 +118,7 @@
                                     <option value="">-- Select a Profile --</option>
                                 </select>
                             </div>
-                            <div class="summaryception-note">
+                            <div class="sc-note">
                                 <span class="fa-solid fa-info-circle"></span>
                                 <small>
                                     Uses a saved SillyTavern Connection Profile. Includes endpoint, API key, model, and presets.
@@ -146,19 +130,19 @@
                         </div>
 
                         <!-- ── Ollama Sub-panel ── -->
-                        <div id="summaryception_ollama_settings" class="summaryception-sub-panel" style="display: none;">
-                            <div class="summaryception-setting-row">
+                        <div id="summaryception_ollama_settings" class="sc-sub-panel" style="display: none;">
+                            <div class="sc-setting-row">
                                 <label for="summaryception_ollama_url">
                                     <span>Ollama URL</span>
                                 </label>
                                 <input id="summaryception_ollama_url" type="text" class="text_pole"
                                        placeholder="http://localhost:11434" />
                             </div>
-                            <div class="summaryception-setting-row">
+                            <div class="sc-setting-row">
                                 <label for="summaryception_ollama_model">
                                     <span>Model</span>
                                 </label>
-                                <div class="summaryception-input-group">
+                                <div class="sc-input-group">
                                     <select id="summaryception_ollama_model" class="text_pole">
                                         <option value="">-- Select Model --</option>
                                     </select>
@@ -169,7 +153,7 @@
                                     </div>
                                 </div>
                             </div>
-                            <div class="summaryception-note">
+                            <div class="sc-note">
                                 <span class="fa-solid fa-info-circle"></span>
                                 <small>
                                     Connects to a local Ollama instance. Requires <code>enableCorsProxy: true</code> in
@@ -180,36 +164,36 @@
                         </div>
 
                         <!-- ── OpenAI Compatible Sub-panel ── -->
-                        <div id="summaryception_openai_settings" class="summaryception-sub-panel" style="display: none;">
-                            <div class="summaryception-setting-row">
+                        <div id="summaryception_openai_settings" class="sc-sub-panel" style="display: none;">
+                            <div class="sc-setting-row">
                                 <label for="summaryception_openai_url">
                                     <span>Endpoint URL</span>
                                 </label>
                                 <input id="summaryception_openai_url" type="text" class="text_pole"
                                        placeholder="http://localhost:1234/v1 or https://openrouter.ai/api/v1" />
                             </div>
-                            <div class="summaryception-setting-row">
+                            <div class="sc-setting-row">
                                 <label for="summaryception_openai_key">
                                     <span>API Key</span>
                                 </label>
                                 <input id="summaryception_openai_key" type="password" class="text_pole"
                                        placeholder="(optional, for cloud services)" autocomplete="off" />
                             </div>
-                            <div class="summaryception-setting-row">
+                            <div class="sc-setting-row">
                                 <label for="summaryception_openai_model">
                                     <span>Model Name</span>
                                 </label>
                                 <input id="summaryception_openai_model" type="text" class="text_pole"
                                        placeholder="e.g. gpt-4o-mini, llama-3.1-8b" />
                             </div>
-                            <div class="summaryception-setting-row">
+                            <div class="sc-setting-row">
                                 <label for="summaryception_openai_max_tokens">
                                     <span>Max Tokens</span>
                                 </label>
                                 <input id="summaryception_openai_max_tokens" type="number" class="text_pole"
                                        min="0" step="100" placeholder="0 = no limit (provider default)" />
                             </div>
-                            <div class="summaryception-setting-row">
+                            <div class="sc-setting-row">
                                 <div id="summaryception_openai_test"
                                      class="menu_button menu_button_icon"
                                      title="Test the OpenAI-compatible connection">
@@ -217,7 +201,7 @@
                                     <span>Test Connection</span>
                                 </div>
                             </div>
-                            <div class="summaryception-note">
+                            <div class="sc-note">
                                 <span class="fa-solid fa-info-circle"></span>
                                 <small>
                                     Works with LM Studio, KoboldCPP, vLLM, text-generation-webui, OpenRouter, or any
@@ -229,15 +213,35 @@
                             </div>
                         </div>
 
+                        <!-- Response length: applies to Default and Connection Profile only -->
+                        <div id="sc_response_length_row" class="sc-setting-row">
+                            <label for="sc_summarizer_response_length">
+                                <span>Summarizer Response Length</span>
+                                <small>Override max response tokens for summarizer calls. 0 = use your preset's value. If you get "max_tokens > 4096 must have stream=true" errors, set to 4096. For reasoning models, ensure this is high enough for thinking + output.</small>
+                            </label>
+                            <input id="sc_summarizer_response_length" type="number" class="text_pole" min="0" step="100" value="0" placeholder="0 = use preset default" />
+                        </div>
+
                         <!-- Connection Status Indicator -->
-                        <div id="summaryception_connection_status" class="summaryception-connection-status" style="display: none;">
+                        <div id="summaryception_connection_status" class="sc-connection-status" style="display: none;">
                             <span id="summaryception_connection_status_icon" class="fa-solid fa-circle"></span>
                             <span id="summaryception_connection_status_text"></span>
                         </div>
                     </div>
+                </div>
+            </div>
 
-                    <!-- Turn Settings -->
-                    <h4 class="sc-section-title">📖 Verbatim Turn Settings</h4>
+            <!-- ═══════════════════════════════════════════════════════════
+                 🔄 Summarization Pacing
+                 ═══════════════════════════════════════════════════════════ -->
+            <div class="inline-drawer sc-group">
+                <div class="inline-drawer-toggle inline-drawer-header">
+                    <b>🔄 Summarization Pacing</b>
+                    <div class="inline-drawer-icon fa-solid fa-circle-chevron-down down"></div>
+                </div>
+                <div class="inline-drawer-content">
+
+                    <h4 class="sc-section-title">Verbatim Turns</h4>
 
                     <div class="sc-row">
                         <label for="sc_verbatim_turns">
@@ -263,8 +267,7 @@
 
                     <hr class="sc-divider" />
 
-                    <!-- Layer Settings -->
-                    <h4 class="sc-section-title">🔄 Layer Settings (the "ception")</h4>
+                    <h4 class="sc-section-title">Layers (the "ception")</h4>
 
                     <div class="sc-row">
                         <label for="sc_snippets_per_layer">
@@ -299,10 +302,18 @@
                         </div>
                     </div>
 
-                    <hr class="sc-divider" />
+                </div>
+            </div>
 
-                    <!-- Prompts -->
-                    <h4 class="sc-section-title">✏️ Summarizer Prompts</h4>
+            <!-- ═══════════════════════════════════════════════════════════
+                 ✏️ Prompts
+                 ═══════════════════════════════════════════════════════════ -->
+            <div class="inline-drawer sc-group">
+                <div class="inline-drawer-toggle inline-drawer-header">
+                    <b>✏️ Prompts</b>
+                    <div class="inline-drawer-icon fa-solid fa-circle-chevron-down down"></div>
+                </div>
+                <div class="inline-drawer-content">
 
                     <div class="sc-row">
                         <label for="sc_summarizer_system_prompt">
@@ -311,9 +322,10 @@
                         <textarea id="sc_summarizer_system_prompt" class="text_pole sc-textarea" rows="3"></textarea>
                     </div>
 
-                    <div class="sc-setting-item">
+                    <div class="sc-row">
                         <label for="sc_prompt_preset">
-                            <small>Prompt Preset</small>
+                            <span>Prompt Preset</span>
+                            <small class="sc-hint">Fills the User Prompt below. Editing it switches the preset to Custom.</small>
                         </label>
                         <select id="sc_prompt_preset" class="text_pole">
                             <option value="narrative">Narrative State (Default)</option>
@@ -370,6 +382,10 @@
                         <textarea id="sc_summarizer_user_prompt" class="text_pole sc-textarea sc-textarea-tall" rows="10"></textarea>
                     </div>
 
+                    <hr class="sc-divider" />
+
+                    <h4 class="sc-section-title">Output</h4>
+
                     <div class="sc-row">
                         <label for="sc_injection_template">
                             <span>Injection Wrapper Template</span>
@@ -378,9 +394,6 @@
                         <textarea id="sc_injection_template" class="text_pole sc-textarea" rows="3"></textarea>
                     </div>
 
-                    <hr class="sc-divider" />
-
-                    <!-- Strip Patterns -->
                     <div class="sc-row">
                         <label for="sc_strip_patterns">
                             <span>Strip Patterns (one per line)</span>
@@ -389,9 +402,42 @@
                         <textarea id="sc_strip_patterns" class="text_pole sc-textarea" rows="4"></textarea>
                     </div>
 
+                </div>
+            </div>
+
+            <!-- ═══════════════════════════════════════════════════════════
+                 🧰 Compatibility & Maintenance
+                 ═══════════════════════════════════════════════════════════ -->
+            <div class="inline-drawer sc-group">
+                <div class="inline-drawer-toggle inline-drawer-header">
+                    <b>🧰 Compatibility &amp; Maintenance</b>
+                    <div class="inline-drawer-icon fa-solid fa-circle-chevron-down down"></div>
+                </div>
+                <div class="inline-drawer-content">
+
+                    <div class="sc-row">
+                        <label class="checkbox_label" for="sc_disable_ghosting">
+                            <input type="checkbox" id="sc_disable_ghosting" />
+                            <span>Disable Message Hiding</span>
+                        </label>
+                        <small class="sc-hint">Messages will still be summarized and excluded from LLM context, but won't be visually hidden. Useful for compatibility with other extensions (QVink, MemoryBooks, etc.).</small>
+                    </div>
+
                     <hr class="sc-divider" />
 
-                    <!-- Debug -->
+                    <h4 class="sc-section-title">Maintenance</h4>
+                    <div class="sc-button-row">
+                        <button id="sc_repair" class="menu_button" title="Unhide assistant messages left hidden without a Summaryception marker">
+                            <i class="fa-solid fa-wrench"></i> Repair Orphans
+                        </button>
+                        <button id="sc_reset_defaults" class="menu_button" title="Reset pacing, prompts and output settings. Memory and connection are kept.">
+                            <i class="fa-solid fa-arrow-rotate-left"></i> Reset to Defaults
+                        </button>
+                    </div>
+
+                    <hr class="sc-divider" />
+
+                    <h4 class="sc-section-title">Diagnostics</h4>
                     <div class="sc-row">
                         <label class="checkbox_label" for="sc_debug_mode">
                             <input type="checkbox" id="sc_debug_mode" />
@@ -399,21 +445,12 @@
                         </label>
                     </div>
 
-                    <div class="sc-row">
+                    <div id="sc_trace_row" class="sc-row sc-indent">
                         <label class="checkbox_label" for="sc_trace_mode">
                             <input type="checkbox" id="sc_trace_mode" />
                             <span>Trace Mode (detailed flow logs)</span>
                         </label>
                         <small class="sc-hint">Requires Debug Mode to be enabled.</small>
-                    </div>
-
-                    <hr class="sc-divider" />
-
-                    <!-- Reset defaults -->
-                    <div class="sc-button-row">
-                        <button id="sc_reset_defaults" class="menu_button">
-                            <i class="fa-solid fa-arrow-rotate-left"></i> Reset to Defaults
-                        </button>
                     </div>
 
                 </div>

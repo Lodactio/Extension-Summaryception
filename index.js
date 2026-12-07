@@ -1697,6 +1697,7 @@ function updateUI() {
         $('#sc_prompt_preset').val(s.promptPreset);
         $('#sc_debug_mode').prop('checked', s.debugMode);
         $('#sc_trace_mode').prop('checked', s.traceMode);
+        updateTraceAvailability();
         $('#sc_strip_patterns').val((s.stripPatterns || []).join('\n'));
         $('#sc_summarizer_response_length').val(s.summarizerResponseLength || 0);
 
@@ -2047,6 +2048,7 @@ function bindUIEvents() {
     $(document).on('change', '#sc_debug_mode', function () {
         getSettings().debugMode = $(this).prop('checked');
         saveSettings();
+        updateTraceAvailability();
     });
 
     $(document).on('change', '#sc_trace_mode', function () {
@@ -2446,7 +2448,7 @@ function bindUIEvents() {
 
     $(document).on('click', '#sc_reset_defaults', function () {
         if (!confirm(
-            'Reset all Advanced Settings to defaults?\n\n' +
+            'Reset settings to defaults?\n\n' +
             'This will reset sliders, prompts, injection template, and strip patterns.\n' +
             'It will NOT clear your summary memory or connection settings.'
         )) return;
@@ -2608,6 +2610,18 @@ function updateConnectionSubPanels(source) {
     if (panels[source]) {
         panels[source].style.display = 'block';
     }
+
+    // Response length override only applies to Default and Connection Profile sources
+    const responseLengthRow = document.getElementById('sc_response_length_row');
+    if (responseLengthRow) {
+        responseLengthRow.style.display = (source === 'default' || source === 'profile') ? '' : 'none';
+    }
+}
+
+function updateTraceAvailability() {
+    const debugOn = $('#sc_debug_mode').prop('checked');
+    $('#sc_trace_mode').prop('disabled', !debugOn);
+    $('#sc_trace_row').toggleClass('sc-disabled', !debugOn);
 }
 
 function populateOllamaModelDropdown(selectElement, models, currentValue) {
@@ -2685,7 +2699,7 @@ function showConnectionStatus(type, message) {
     if (!container || !icon || !text) return;
 
     container.style.display = 'flex';
-    container.className = 'summaryception-connection-status ' + type;
+    container.className = 'sc-connection-status ' + type;
 
     const icons = {
         success: 'fa-solid fa-circle-check',
