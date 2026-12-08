@@ -52,6 +52,9 @@ const TUNING = Object.freeze({
     // ── Injection Placement ────────────────────────────────────────
     // Position, depth, role and WI scan are user settings (see defaultSettings).
     injectionDepthMax:        100,      // upper bound for the depth input
+    injectionTopDepth:        10_000,   // "Top of chat history": deeper than any chat, so ST places the
+                                        // block before the oldest message sent. ST scans every depth up to
+                                        // its MAX_INJECTION_DEPTH (10,000) on each generation, so this costs nothing extra.
 
     // ── Toast Durations (ms) ───────────────────────────────────────
     // Named by intent so you can tune notification verbosity in one place.
@@ -119,13 +122,14 @@ Write in short phrases, no more than 20; output must be a single line:`,
     disableGhosting: false,  // true = mark as summarized but don't hide messages
 
     // ─── Injection Placement ─────────────────────────────────────
-    // Default (in-chat, depth 12, user role) balances prompt caching against model
-    // attention: only the last ~12 messages are re-processed when the summary changes,
-    // and the block sits close enough to the end that small models still use it
-    // without it crowding out the latest turns.
-    injectionPosition: 'in_chat',   // 'in_chat' | 'after_main' | 'before_main'
+    // Default (in-chat, depth 12, user role) keeps the block close enough to the latest
+    // turns that small models use it, without crowding out those turns. The trade-off is
+    // prompt caching: the block moves with every new turn, so it and the ~12 messages
+    // after it are processed again on most turns. 'chat_top' and the main-prompt
+    // positions only change when the summary updates.
+    injectionPosition: 'in_chat',   // 'in_chat' | 'chat_top' | 'after_main' | 'before_main'
     injectionDepth: 12,             // in-chat only: messages back from the newest one
-    injectionRole: 'user',          // in-chat only: 'system' | 'user' | 'assistant'
+    injectionRole: 'user',          // in-chat and chat_top: 'system' | 'user' | 'assistant'
     injectionScan: false,           // let World Info scan the summary text for keywords
 
     stripPatterns: [
@@ -771,40 +775,63 @@ function restorePromptToggles(snapshot) {
 
 // ─── Output Cleaning ─────────────────────────────────────────────────
 
+// Reasoning formats: [opening tag, closing tag]. Matched case-insensitively.
+const REASONING_TAGS = Object.freeze([
+    ['<|channel>thought', '<channel|>'],   // Gemma 4
+    ['<think>', '</think>'],               // DeepSeek-R1, Qwen3, many local models
+    ['<thinking>', '</thinking>'],
+    ['<reasoning>', '</reasoning>'],
+    ['<thought>', '</thought>'],
+    ['<reflect>', '</reflect>'],
+    ['<inner_monologue>', '</inner_monologue>'],
+]);
+
+function escapeRegExp(str) {
+    return str.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+}
+
 /**
- * Strip reasoning tags, thinking blocks, and other model artifacts
- * from the summarizer output. Uses configurable patterns plus
- * regex for common reasoning block formats.
+ * Strip reasoning blocks, wrapper tags and other model artifacts from the
+ * summarizer output.
+ *
+ * Order matters: reasoning blocks are removed first, while their tags are still
+ * there to find them. The user's strip patterns run afterwards, so a pattern
+ * such as `<|channel>thought` can no longer remove the tags and leave the
+ * reasoning text behind (issue #32).
  */
 function cleanSummarizerOutput(raw) {
     let text = raw;
 
     const s = getSettings();
 
-    // Remove configurable strip patterns
-    for (const pattern of s.stripPatterns) {
-        while (text.includes(pattern)) {
-            text = text.replace(pattern, '');
+    for (const [open, close] of REASONING_TAGS) {
+        // Complete blocks: <think>…</think>
+        const block = new RegExp(`${escapeRegExp(open)}[\\s\\S]*?${escapeRegExp(close)}`, 'gi');
+        text = text.replace(block, '');
+
+        // Opening tag supplied by the chat template, so only the closing tag
+        // appears: everything before the last closing tag is reasoning.
+        const closeRe = new RegExp(escapeRegExp(close), 'gi');
+        let lastClose = -1;
+        let match;
+        while ((match = closeRe.exec(text)) !== null) {
+            lastClose = match.index + match[0].length;
         }
+        if (lastClose !== -1) text = text.slice(lastClose);
+
+        // Unterminated block (reply cut off mid-reasoning): drop from the opening tag on.
+        const openIdx = text.toLowerCase().indexOf(open.toLowerCase());
+        if (openIdx !== -1) text = text.slice(0, openIdx);
     }
 
-    // Remove common reasoning blocks (content between tag pairs)
-    const blockPatterns = [
-        /<\|channel>thought[\s\S]*?<channel\|>/gi,
-        /<thinking>[\s\S]*?<\/thinking>/gi,
-        /<output>([\s\S]*?)<\/output>/gi,
-        /<reasoning>[\s\S]*?<\/reasoning>/gi,
-        /<thought>[\s\S]*?<\/thought>/gi,
-        /<reflect>[\s\S]*?<\/reflect>/gi,
-        /<inner_monologue>[\s\S]*?<\/inner_monologue>/gi,
-    ];
+    // <output>…</output> wraps the answer: keep the content.
+    text = text.replace(/<output>([\s\S]*?)<\/output>/gi, '$1');
 
-    for (const regex of blockPatterns) {
-        // For <output> tags, keep the content inside
-        if (regex.source.includes('output')) {
-            text = text.replace(regex, '$1');
-        } else {
-            text = text.replace(regex, '');
+    // Then the configurable strip patterns
+    for (const pattern of s.stripPatterns) {
+        if (!pattern) continue;
+        while (text.includes(pattern)) {
+            text = text.replace(pattern, '');
         }
     }
 
@@ -1559,6 +1586,7 @@ function assembleSummaryBlock() {
 const INJECTION_POSITIONS = Object.freeze({
     after_main:  0,   // IN_PROMPT — after the main prompt / story string
     in_chat:     1,   // IN_CHAT — inside the chat history at a depth
+    chat_top:    1,   // IN_CHAT at TUNING.injectionTopDepth — before the oldest message sent
     before_main: 2,   // BEFORE_PROMPT — before the main prompt
 });
 
@@ -1573,9 +1601,11 @@ function getInjectionPlacement() {
     const s = getSettings();
     const position = INJECTION_POSITIONS[s.injectionPosition] ?? INJECTION_POSITIONS[defaultSettings.injectionPosition];
     const rawDepth = parseInt(s.injectionDepth, 10);
-    const depth = Number.isFinite(rawDepth)
-        ? Math.min(Math.max(rawDepth, 0), TUNING.injectionDepthMax)
-        : defaultSettings.injectionDepth;
+    const depth = s.injectionPosition === 'chat_top'
+        ? TUNING.injectionTopDepth
+        : Number.isFinite(rawDepth)
+            ? Math.min(Math.max(rawDepth, 0), TUNING.injectionDepthMax)
+            : defaultSettings.injectionDepth;
     const role = INJECTION_ROLES[s.injectionRole] ?? INJECTION_ROLES[defaultSettings.injectionRole];
     const scan = !!s.injectionScan;
     return { position, depth, role, scan };
@@ -2766,16 +2796,18 @@ function updateConnectionSubPanels(source) {
         panels[source].style.display = 'block';
     }
 
-    // Response length override only applies to the Default source (see sendSummarizerRequest)
+    // Response length applies to the Default and Connection Profile sources (see sendSummarizerRequest)
     const responseLengthRow = document.getElementById('sc_response_length_row');
     if (responseLengthRow) {
-        responseLengthRow.style.display = source === 'default' ? '' : 'none';
+        responseLengthRow.style.display = (source === 'default' || source === 'profile') ? '' : 'none';
     }
 }
 
 function updateInjectionPlacementUI() {
-    const inChat = $('#sc_injection_position').val() === 'in_chat';
-    $('#sc_injection_in_chat_options').toggle(inChat);
+    const position = $('#sc_injection_position').val();
+    // Role applies to both chat-history positions; depth only to in-chat.
+    $('#sc_injection_in_chat_options').toggle(position === 'in_chat' || position === 'chat_top');
+    $('#sc_injection_depth_row').toggle(position === 'in_chat');
 }
 
 function updateTraceAvailability() {

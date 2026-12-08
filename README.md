@@ -225,7 +225,7 @@ All settings are in the SillyTavern Extensions panel under **🧠 Summaryception
 |---|---|---|
 | Pause Summarization | Off | Stops summarizing new turns but keeps injecting existing memory, so the prompt stays cache-friendly. Force Summarize still works while paused |
 | Disable Message Hiding | Off | Summarize and exclude turns from context without hiding them in the chat (see [Ghost Mode](#-non-destructive-ghost-mode)) |
-| Summarizer Response Length | 0 | Max response tokens for the Default source. 0 = use your preset's value. (OpenAI Compatible has its own Max Tokens field) |
+| Summarizer Response Length | 0 | Max response tokens for the Default and Connection Profile sources. 0 = your preset's value (Default) or 4096 (Connection Profile). OpenAI Compatible has its own Max Tokens field |
 | Debug Mode / Trace Mode | Off | Verbose browser-console logging; Trace needs Debug on |
 
 **Reset to Defaults** restores pacing, injection placement, prompts, strip patterns, response length and debug settings. It keeps your memory and connection settings.
@@ -236,12 +236,18 @@ The **📍 Injection** section controls where the summary block is placed in the
 
 | Setting | Default | Options |
 |---|---|---|
-| Position | In-chat @ depth | In-chat @ depth, After main prompt, Before main prompt |
+| Position | In-chat @ depth | In-chat @ depth, Top of chat history, After main prompt, Before main prompt |
 | Depth | 12 | Messages back from the newest one (in-chat only, 0–100) |
-| Role | User | User, System, Assistant (in-chat only) |
+| Role | User | User, System, Assistant (in-chat and top of chat history) |
 | World Info scan | Off | Let lorebook keywords in the summary trigger entries |
 
-The default balances prompt caching against model attention. When the summary updates, only the ~12 messages after it are re-processed, so large hosted models keep good cache hits and small local models re-process little. It also sits close enough to the end to be used without crowding out the latest turns. Use **Restore Recommended Placement** to return to it.
+**How placement affects attention and prompt caching:**
+
+- **In-chat @ depth 12 (default)** keeps the summary close to the latest turns, where small models reliably use it without it crowding out those turns. The cost is caching: the block moves with every new turn, so the summary and the ~12 messages after it are processed again on most turns. Lower depths re-process fewer messages per turn but sit closer to the model's focus.
+- **Top of chat history** puts the summary before the oldest message still sent, so the prompt stays unchanged between summary updates. This is the best choice for prompt caching (paid APIs, local KV cache). If the context fills up, the oldest messages are dropped first, and this block with them.
+- **Before / After main prompt** keep the summary in the system area, outside the conversation, and are just as cache-friendly. In Text Completion mode they need `{{anchorBefore}}` / `{{anchorAfter}}` in your context template.
+
+In every position, a summary update re-processes the whole chat history, because the oldest turns are hidden at the same moment. Use **Restore Recommended Placement** to return to the default.
 
 ### Prompt Presets
 

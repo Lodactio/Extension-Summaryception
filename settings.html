@@ -213,11 +213,11 @@
                             </div>
                         </div>
 
-                        <!-- Response length: applies to the Default source only -->
+                        <!-- Response length: applies to the Default and Connection Profile sources -->
                         <div id="sc_response_length_row" class="sc-setting-row">
                             <label for="sc_summarizer_response_length">
                                 <span>Summarizer Response Length</span>
-                                <small>Override max response tokens for summarizer calls through the Default connection. 0 = use your preset's value. If you get "max_tokens > 4096 must have stream=true" errors, set to 4096. For reasoning models, ensure this is high enough for thinking + output.</small>
+                                <small>Max response tokens for summarizer calls. 0 = your preset's value (Default) or 4096 (Connection Profile). If you get "max_tokens > 4096 must have stream=true" errors, set to 4096. For reasoning models, ensure this is high enough for thinking + output.</small>
                             </label>
                             <input id="sc_summarizer_response_length" type="number" class="text_pole" min="0" step="100" value="0" placeholder="0 = use preset default" />
                         </div>
@@ -318,10 +318,12 @@
                     <div class="sc-note">
                         <span class="fa-solid fa-info-circle"></span>
                         <small>
-                            The default (<b>In-chat, depth 12, User</b>) balances prompt caching against model attention.
-                            When the summary changes, only the messages after it are re-processed, so large hosted models keep good
-                            cache hits and small local models re-process little. It is also close enough to the end to be used,
-                            without crowding out the latest turns.
+                            The default (<b>In-chat, depth 12, User</b>) keeps the summary close to the latest turns, where small
+                            models reliably use it. It costs prompt caching: the block moves with every new turn, so the summary and the
+                            ~12 messages after it are processed again on most turns.
+                            <b>Top of chat history</b> and the main-prompt positions leave the prompt unchanged between summary updates,
+                            which suits large models and paid APIs with prompt caching. In every position, a summary update re-processes
+                            the whole history, because the oldest turns are hidden at the same time.
                         </small>
                     </div>
 
@@ -331,22 +333,25 @@
                         </label>
                         <select id="sc_injection_position" class="text_pole">
                             <option value="in_chat">In-chat @ depth (recommended)</option>
+                            <option value="chat_top">Top of chat history (best caching)</option>
                             <option value="after_main">After main prompt / story string</option>
                             <option value="before_main">Before main prompt / story string</option>
                         </select>
                         <small class="sc-hint">
-                            Main-prompt positions sit at the very top of the prompt: every summary update changes the prompt from there on,
-                            so less of it can be reused from cache. They keep the summary out of the conversation itself.
+                            Top of chat history goes before the oldest message still sent; if the context fills up, the oldest
+                            messages are dropped first, and this block with them. Main-prompt positions keep the summary out of the
+                            conversation; in Text Completion they need <code>{{anchorBefore}}</code> / <code>{{anchorAfter}}</code>
+                            in your context template.
                         </small>
                     </div>
 
                     <div id="sc_injection_in_chat_options" class="sc-sub-panel">
-                        <div class="sc-row">
+                        <div id="sc_injection_depth_row" class="sc-row">
                             <label for="sc_injection_depth">
                                 <span>Depth</span>
                                 <small class="sc-hint">
                                     Messages back from the newest one. 0 = after the last message.
-                                    Lower = stronger influence and less to re-process on updates, but more intrusive for small models.
+                                    Lower = closer to the model's focus and fewer messages re-processed each turn, but more intrusive for small models.
                                     Higher = further from the model's focus. Deeper than the chat puts it at the top of the history.
                                 </small>
                             </label>
