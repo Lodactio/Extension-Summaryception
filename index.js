@@ -2699,10 +2699,10 @@ function updateConnectionSubPanels(source) {
         panels[source].style.display = 'block';
     }
 
-    // Response length override only applies to Default and Connection Profile sources
+    // Response length override only applies to the Default source (see sendSummarizerRequest)
     const responseLengthRow = document.getElementById('sc_response_length_row');
     if (responseLengthRow) {
-        responseLengthRow.style.display = (source === 'default' || source === 'profile') ? '' : 'none';
+        responseLengthRow.style.display = source === 'default' ? '' : 'none';
     }
 }
 

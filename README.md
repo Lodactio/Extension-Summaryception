@@ -39,17 +39,18 @@ And because each snippet is written with knowledge of all previous snippets, the
 ## 🔄 How It Works
 
 ```
-YOUR CHAT (e.g., 200 turns)
+YOUR CHAT (e.g., 1,000 turns)
 │
-│  Turns 1-180: Ghosted (hidden from LLM, still readable by you)
-│  Turns 181-200: Kept VERBATIM (7 most recent assistant turns)
+│  Turns 1-990: Ghosted (hidden from LLM, still readable by you)
+│  Turns 991-1,000: Kept VERBATIM (10 most recent assistant turns)
 │
 │  The ghosted turns have been compressed into:
 │
 │  ┌──────────────────────────────────────────┐
-│  │  LAYER 2 (Deep Memory)                   │
-│  │  Ultra-compressed summaries of Layer 1   │
-│  │  Each covers ~27 turns                   │
+│  │  LAYER 2+ (Deep Memory)                  │
+│  │  Ultra-compressed summaries of the layer │
+│  │  above. Each Layer 2 snippet covers ~27  │
+│  │  turns, Layer 3 ~81, and so on           │
 │  ├──────────────────────────────────────────┤
 │  │  LAYER 1 (Meta-Summaries)                │
 │  │  Compressed summaries of Layer 0         │
@@ -59,45 +60,47 @@ YOUR CHAT (e.g., 200 turns)
 │  │  Direct summaries of conversation turns  │
 │  │  Each covers ~3 turns                    │
 │  ├──────────────────────────────────────────┤
-│  │  VERBATIM TURNS (most recent 7)          │
+│  │  VERBATIM TURNS (most recent 10)         │
 │  │  Sent word-for-word to the LLM           │
 │  └──────────────────────────────────────────┘
 │
-│  Total context: ~12k tokens
+│  Total context: ~11k tokens
 │  Total narrative coverage: EVERYTHING
 ```
 
+A **turn** here means one assistant reply together with the user message before it. The verbatim limit and batch size count assistant replies.
+
 ### The "Ception" — Recursive Layer Promotion
 
-When a layer fills up (default: 30 snippets), the oldest snippets are promoted to the next deeper layer:
+When a layer goes over its limit (default: 20 snippets), the oldest snippets are promoted to the next deeper layer:
 
 1. **Seed promotion** — The very first time a deeper layer opens, the oldest snippet is promoted **directly** as a seed, no LLM call, preserving maximum information as the foundation for that layer.
 2. **Subsequent promotions** — Additional overflow snippets (default: 3 at a time) are summarized together against the destination layer's existing content (including the seed) as prior context.
 3. **Cascade** — If the destination layer also fills up, the process repeats, creating Layer 2, Layer 3, etc.
 
-Each layer multiplies the turn coverage per snippet while maintaining coherent narrative continuity.
+Each layer multiplies the turn coverage per snippet while maintaining coherent narrative continuity. The deepest allowed layer (set by **Maximum Layer Depth**, default 5, so Layers 0–4) is never promoted further: it keeps growing past the per-layer limit.
 
 ---
 
 ## 📊 The Math
 
-*Using ~70 tokens per snippet as a working median. Actual snippets range from ~30 tokens (late-layer, minimal delta) to ~100 tokens (early context establishment). Your results will vary based on narrative density.*
+*Using ~70 tokens per snippet as a working median, and ~700 tokens per verbatim assistant turn. Actual snippets range from ~30 tokens (late-layer, minimal delta) to ~100 tokens (early context establishment). Your results will vary based on narrative density.*
 
-### Default Settings (30 snippets/layer, 3 turns/batch, 3 snippets/promotion)
+### Default Settings (10 verbatim turns, 20 snippets/layer, 3 turns/batch, 3 snippets/promotion, 5 layers)
 
 Each promotion merges 3 snippets into 1, so each layer multiplies turn coverage by 3×.
 
 | Layer | Snippets | Turns per Snippet | Total Turns Covered | ~Tokens |
 |---|---|---|---|---|
-| Verbatim | 7 turns | — | 7 | ~5,000 |
-| Layer 0 | 30 | 3 | 90 | ~2,100 |
-| Layer 1 | 30 | 9 | 270 | ~2,100 |
-| Layer 2 | 30 | 27 | 810 | ~2,100 |
-| Layer 3 | 30 | 81 | 2,430 | ~2,100 |
-| Layer 4 | 30 | 243 | 7,290 | ~2,100 |
-| **Total** | — | — | **~10,897 turns** | **~15,500 tokens** |
+| Verbatim | 10 turns | — | 10 | ~7,000 |
+| Layer 0 | 20 | 3 | 60 | ~1,400 |
+| Layer 1 | 20 | 9 | 180 | ~1,400 |
+| Layer 2 | 20 | 27 | 540 | ~1,400 |
+| Layer 3 | 20 | 81 | 1,620 | ~1,400 |
+| Layer 4 | 20 | 243 | 4,860 | ~1,400 |
+| **Total** | — | — | **~7,270 turns** | **~14,000 tokens** |
 
-> **Nearly 11,000 turns of narrative history in ~16k tokens.**
+> **Over 7,000 turns of narrative history in ~14k tokens** — and Layer 4 keeps absorbing older history beyond that, at ~70 tokens per 243 turns.
 
 ### Conservative Estimate (smaller snippets at deeper layers)
 
@@ -105,17 +108,19 @@ In practice, deeper layers produce shorter snippets as they compress already-com
 
 | Layer | Snippets | Turns per Snippet | ~Tokens/Snippet | ~Layer Tokens |
 |---|---|---|---|---|
-| Verbatim | 7 turns | — | — | ~5,000 |
-| Layer 0 | 30 | 3 | ~80 | ~2,400 |
-| Layer 1 | 30 | 9 | ~70 | ~2,100 |
-| Layer 2 | 30 | 27 | ~60 | ~1,800 |
-| Layer 3 | 30 | 81 | ~50 | ~1,500 |
-| Layer 4 | 30 | 243 | ~40 | ~1,200 |
-| **Total** | — | — | — | **~14,000 tokens** |
+| Verbatim | 10 turns | — | — | ~7,000 |
+| Layer 0 | 20 | 3 | ~80 | ~1,600 |
+| Layer 1 | 20 | 9 | ~70 | ~1,400 |
+| Layer 2 | 20 | 27 | ~60 | ~1,200 |
+| Layer 3 | 20 | 81 | ~50 | ~1,000 |
+| Layer 4 | 20 | 243 | ~40 | ~800 |
+| **Total** | — | — | — | **~13,000 tokens** |
 
-> **~11,000 turns in ~14k tokens.** The raw conversation? Roughly **15–25 million tokens.** That's a compression ratio approaching **1,000:1**.
+> **~7,000 turns in ~13k tokens.** The raw conversation? Roughly **10–17 million tokens.** That's a compression ratio approaching **1,000:1**.
 
-For comparison, most roleplayers hit 17,500 tokens by **turn 10** with verbatim context. Summaryception uses the same budget to remember **eleven thousand**.
+For comparison, most roleplayers hit 17,500 tokens by **turn 10** with verbatim context. Summaryception uses less than that budget to remember **seven thousand**.
+
+Raise **Max Snippets per Layer** to trade tokens for detail: at 30 per layer, the same five layers cover ~10,900 turns in ~17.5k tokens.
 
 ---
 
@@ -123,15 +128,18 @@ For comparison, most roleplayers hit 17,500 tokens by **turn 10** with verbatim 
 
 Summaryception never deletes your messages. Summarized turns are **ghosted** — hidden from the LLM context but fully visible and readable in your chat UI. Scroll up anytime to read the original prose.
 
-- 👻 Ghosted messages show a system icon in the chat
-- Clear Memory unghosts everything instantly
+- 👻 Ghosting uses SillyTavern's native `/hide`, so ghosted messages show the usual hidden-message ghost icon
+- Messages you hid yourself before they were summarized are skipped, not marked as ghosted
+- Clear Memory unghosts everything Summaryception hid. It unhides the whole summarized range in one command, so messages you hid yourself inside that range become visible again
 - Your chat file is never modified destructively
+
+Using another extension that also hides or manages messages (QVink, MemoryBooks, etc.)? Turn on **Disable Message Hiding**: turns are still summarized and kept out of the LLM context, but are no longer hidden in the chat.
 
 ---
 
 ## 🧹 Clean Prompt Isolation
 
-When Summaryception calls the summarizer, it **temporarily disables all Chat Completion preset toggles** — your creative writing prompts, character instructions, scenario text, everything. The summarizer sees only its own system prompt and the passage to summarize.
+With the **Default** connection source, Summaryception **temporarily disables all Chat Completion preset toggles** while it calls the summarizer — your creative writing prompts, character instructions, scenario text, everything. The summarizer sees only its own system prompt and the passage to summarize. The **OpenAI Compatible** and **Ollama** sources send their own minimal request and never touch your preset. **Connection Profile** is not isolated (see [Connection Settings](#-connection-settings)).
 
 This means:
 - ✅ No 4k tokens of story-writing instructions competing with a 200-token summarization task
@@ -147,7 +155,7 @@ This is the core innovation. The summarizer prompt receives:
 | Variable | Contents |
 |---|---|
 | `{{player_name}}` | Your active persona name |
-| `{{context_str}}` | **That layer's existing summaries** — everything already recorded |
+| `{{context_str}}` | **Everything already recorded** — for new turns, all existing snippets (deepest layer first); for a promotion, the destination layer and every deeper layer |
 | `{{story_txt}}` | The new passage to summarize |
 
 The instruction: *"Summarize only necessary elements to coherently continue the Prior Context. Exclude anything already covered."*
@@ -156,7 +164,7 @@ This means:
 - **Snippet 1** has to establish characters, setting, relationships (~80–100 tokens)
 - **Snippet 5** only records new events — characters and setting are established (~50–70 tokens)
 - **Snippet 10** is pure narrative delta — just what changed (~30–50 tokens)
-- **Layer promotions** work the same way — each deeper layer summarizes against its own existing content
+- **Layer promotions** work the same way — each promotion summarizes against the destination layer and the layers below it
 
 Every summary is a **minimal diff**, not a redundant recap.
 
@@ -166,19 +174,21 @@ Every summary is a **minimal diff**, not a redundant recap.
 
 - **Exponential backoff** with jitter for rate limits (429) and server errors (500/502/503/504)
 - **Retry-After header** respected when the server provides one
-- Retries up to 5 times with delays from 2s → 60s
+- Retries up to 5 times with delays from 2s → 60s; each request times out after 120s
 - **Failed batches are never ghosted** — turns stay visible for the next attempt
 - Network errors, timeouts, and empty responses are all handled gracefully
+- During a backlog catch-up, 3 failures in a row pause the run; progress is kept and it resumes on the next message
+- **Strip Patterns** remove reasoning-model artifacts (`<thinking>`, `<output>`, channel tags) from the summarizer's output
 
 ---
 
 ## 📦 Backlog Detection
 
-Opening an existing chat with 100+ messages? Summaryception detects the backlog and offers you a choice:
+Opening an existing chat, or lowering the verbatim limit? When more than two batches' worth of turns (default: 6 assistant turns) are waiting past the verbatim limit, Summaryception offers you a choice:
 
 | Option | What it does |
 |---|---|
-| **Process Entire Backlog** | Summarizes everything with a cancelable progress bar |
+| **Process Entire Backlog** | Summarizes everything with a progress bar; **Stop** cancels |
 | **Skip Backlog** | Ignores old turns, only tracks new ones going forward |
 | **Just One Batch** | Processes a single batch now, handles the rest incrementally |
 
@@ -188,15 +198,37 @@ Progress is saved continuously — cancel anytime and pick up where you left off
 
 ## ⚙️ Configuration
 
-All settings are adjustable from the SillyTavern Extensions panel:
+All settings are in the SillyTavern Extensions panel under **🧠 Summaryception**. The top of the panel holds the everyday controls (Enable, Pause, Force Summarize, Stop, Layer Stats); everything else is in collapsible sections:
+
+| Section | Contents |
+|---|---|
+| 🗂️ **Memory** | Snippet Browser, Injection Preview, Import / Export / Clear Memory |
+| 🔌 **Summarizer Connection** | Connection source and its settings, response length |
+| 🔄 **Summarization Pacing** | Verbatim turns, batch size, layer settings |
+| 📍 **Injection** | Where the summary goes in the prompt, wrapper template |
+| ✏️ **Prompts** | System prompt, prompt preset and saved custom prompts, user prompt, strip patterns |
+| 🧰 **Compatibility & Maintenance** | Disable Message Hiding, Repair Orphans, Reset to Defaults, debug logging |
+
+### Summarization Pacing
 
 | Setting | Default | Description |
 |---|---|---|
-| Verbatim Turns | 10 | Recent assistant turns kept word-for-word |
-| Turns per Batch | 3 | Oldest turns summarized together per trigger |
-| Snippets per Layer | 30 | Max snippets before promoting to next layer |
+| Verbatim Assistant Turns to Keep | 10 | Recent assistant turns kept word-for-word |
+| Turns per Summary Batch | 3 | Oldest turns summarized together per trigger |
+| Max Snippets per Layer | 20 | Max snippets before promoting to next layer |
 | Snippets per Promotion | 3 | How many snippets merge on promotion |
-| Max Layers | 5 | Maximum recursion depth |
+| Maximum Layer Depth | 5 | Number of layers (Layer 0 to Layer 4 by default) |
+
+### Other Controls
+
+| Setting | Default | Description |
+|---|---|---|
+| Pause Summarization | Off | Stops summarizing new turns but keeps injecting existing memory, so the prompt stays cache-friendly. Force Summarize still works while paused |
+| Disable Message Hiding | Off | Summarize and exclude turns from context without hiding them in the chat (see [Ghost Mode](#-non-destructive-ghost-mode)) |
+| Summarizer Response Length | 0 | Max response tokens for the Default source. 0 = use your preset's value. (OpenAI Compatible has its own Max Tokens field) |
+| Debug Mode / Trace Mode | Off | Verbose browser-console logging; Trace needs Debug on |
+
+**Reset to Defaults** restores pacing, injection placement, prompts, strip patterns, response length and debug settings. It keeps your memory and connection settings.
 
 ### Injection Placement
 
@@ -219,12 +251,13 @@ The default balances prompt caching against model attention. When the summary up
 | **Game State** | Roguelites, strategy, mechanical games | Plot points, quests, locations, interactables, state changes |
 | **Custom** | Your own prompt | Whatever you write |
 
-Select a preset from the dropdown in Prompts, or edit the prompt directly — it auto-switches to Custom.
+The preset sets the summarizer **user prompt**. Select one from the dropdown in Prompts, or edit the prompt directly — it auto-switches to Custom. Custom prompts can be saved under a name, reloaded, deleted, and exported or imported as `.txt` files.
 
 Plus fully customizable:
 - 📝 Summarizer system prompt
 - 📝 Summarizer user prompt (with `{{player_name}}`, `{{context_str}}`, `{{story_txt}}` variables)
-- 📝 Injection wrapper template (in the Injection section)
+- 📝 Injection wrapper template (in the Injection section; `{{summary}}` becomes a numbered list of snippets, deepest layer first)
+- 📝 Strip patterns (one per line)
 
 ---
 
@@ -235,11 +268,13 @@ Summaryception can use different backends for summarization, independent of your
 | Source | Description |
 |---|---|
 | **Default** | Uses SillyTavern's active connection — simplest setup |
-| **OpenAI Compatible** | Direct endpoint with URL, API key, and model — bypasses all ST formatting |
+| **OpenAI Compatible** | Direct endpoint with URL, API key, model and max tokens — bypasses all ST formatting. Works with LM Studio, KoboldCPP, vLLM, text-generation-webui, OpenRouter, etc. Has a **Test Connection** button |
 | **Ollama** | Local Ollama instance with model browser |
 | **Connection Profile** | Uses an ST Connection Profile (⚠️ inherits preset formatting — may degrade summary quality) |
 
 > 💡 **Recommended:** Use **Default** or **OpenAI Compatible** for cleanest results. Connection Profiles inject preset formatting into summary requests, which can cause the model to roleplay instead of summarize.
+
+> 🌐 **Local endpoints** (Ollama, LM Studio, etc.) are called from your browser, so they need `enableCorsProxy: true` in SillyTavern's `config.yaml`. For Ollama you can instead set `OLLAMA_ORIGINS=*` on the Ollama server. Cloud APIs such as OpenRouter work without the proxy.
 
 ---
 
@@ -247,12 +282,12 @@ Summaryception can use different backends for summarization, independent of your
 
 - **Layer Stats** — Always-visible overview of snippet counts per layer and ghosted message count
 - **Injection Preview** — See exactly what gets sent to the LLM
-- **Snippet Browser** — Browse, edit, regenerate, and delete individual snippets across all layers
-- **Export/Import** — Save and restore memory as JSON
-- **Force Summarize** — Manually trigger summarization
+- **Snippet Browser** — Browse, edit, regenerate, and delete individual snippets across all layers (🌱 marks a seed snippet)
+- **Export/Import** — Save and restore the current chat's memory as JSON
+- **Force Summarize** — Summarize every turn past the verbatim limit now, even while paused
 - **Stop** — Abort any running summarization, progress saved
-- **Repair** — Find and fix orphaned hidden messages
-- **Slash Commands** — `/sc-status`, `/sc-preview`, `/sc-clear`
+- **Repair Orphans** — Unhide assistant messages left hidden without a Summaryception marker (for example after an interrupted run)
+- **Slash Commands** — `/sc-status` (layer status), `/sc-preview` (the block that would be injected), `/sc-clear` (clear this chat's memory and unghost its messages)
 
 ---
 
@@ -281,11 +316,11 @@ Restart SillyTavern and enable the extension.
 
 | | Traditional Summary | Summaryception |
 |---|---|---|
-| **Compression** | ~10:1, lossy | ~125:1 per snippet, lossless |
-| **Context at turn 100** | 30k+ tokens or truncated | ~10k tokens |
-| **Context at turn 1,000** | Impossible without truncation | ~13k tokens |
-| **Context at turn 10,000** | Literally impossible | ~16k tokens |
-| **Lost information** | Lots — hedged by keeping more raw turns | None — every state change is tracked |
+| **Compression** | ~10:1, lossy | ~125:1 per snippet, plot-relevant beats kept |
+| **Context at turn 100** | 30k+ tokens or truncated | ~9k tokens |
+| **Context at turn 1,000** | Impossible without truncation | ~11k tokens |
+| **Context at turn 10,000** | Literally impossible | ~15k tokens |
+| **Lost information** | Lots — hedged by keeping more raw turns | Minimal — the summarizer records every state change, not prose |
 | **Coherence over time** | Degrades as context grows | Stable indefinitely |
 | **Works with budget models** | Poorly — needs powerful summarizer | Excellently — prompt does the heavy lifting |
 

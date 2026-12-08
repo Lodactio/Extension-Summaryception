@@ -213,11 +213,11 @@
                             </div>
                         </div>
 
-                        <!-- Response length: applies to Default and Connection Profile only -->
+                        <!-- Response length: applies to the Default source only -->
                         <div id="sc_response_length_row" class="sc-setting-row">
                             <label for="sc_summarizer_response_length">
                                 <span>Summarizer Response Length</span>
-                                <small>Override max response tokens for summarizer calls. 0 = use your preset's value. If you get "max_tokens > 4096 must have stream=true" errors, set to 4096. For reasoning models, ensure this is high enough for thinking + output.</small>
+                                <small>Override max response tokens for summarizer calls through the Default connection. 0 = use your preset's value. If you get "max_tokens > 4096 must have stream=true" errors, set to 4096. For reasoning models, ensure this is high enough for thinking + output.</small>
                             </label>
                             <input id="sc_summarizer_response_length" type="number" class="text_pole" min="0" step="100" value="0" placeholder="0 = use preset default" />
                         </div>
@@ -287,7 +287,7 @@
                         </label>
                         <div class="sc-slider-row">
                             <input type="range" id="sc_snippets_per_promotion" min="2" max="20" step="1" />
-                            <span id="sc_snippets_per_promotion_val" class="sc-val">2</span>
+                            <span id="sc_snippets_per_promotion_val" class="sc-val">3</span>
                         </div>
                     </div>
 
@@ -464,7 +464,7 @@
                         <label for="sc_summarizer_user_prompt">
                             <span>User Prompt (Turn → Snippet & Layer Promotion)</span>
                             <small class="sc-hint">
-                                Variables: <code>{{player_name}}</code> <code>{{context_str}}</code> (that layer's existing snippets) <code>{{story_txt}}</code> (passage to summarize)
+                                Variables: <code>{{player_name}}</code> <code>{{context_str}}</code> (snippets already recorded) <code>{{story_txt}}</code> (passage to summarize)
                             </small>
                         </label>
                         <textarea id="sc_summarizer_user_prompt" class="text_pole sc-textarea sc-textarea-tall" rows="10"></textarea>
