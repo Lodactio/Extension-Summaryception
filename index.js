@@ -319,6 +319,11 @@ function getSettings() {
     if (!extensionSettings[MODULE_NAME]) {
         extensionSettings[MODULE_NAME] = structuredClone(defaultSettings);
     }
+    // Existing installs keep the generic Player/Assistant labels they had before
+    // this setting existed; only fresh installs get speaker names by default.
+    if (!Object.hasOwn(extensionSettings[MODULE_NAME], 'useSpeakerNames')) {
+        extensionSettings[MODULE_NAME].useSpeakerNames = false;
+    }
     for (const key of Object.keys(defaultSettings)) {
         if (!Object.hasOwn(extensionSettings[MODULE_NAME], key)) {
             extensionSettings[MODULE_NAME][key] = defaultSettings[key];

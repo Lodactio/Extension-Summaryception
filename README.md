@@ -156,7 +156,7 @@ This is the core innovation. The summarizer prompt receives:
 |---|---|
 | `{{player_name}}` | Your active persona name |
 | `{{context_str}}` | **Everything already recorded** — for new turns, all existing snippets (deepest layer first); for a promotion, the destination layer and every deeper layer |
-| `{{story_txt}}` | The new passage to summarize. Each line starts with the speaker's name (e.g. `Seraphina:`), or `Player:` / `Assistant:` if **Label speakers by name** is off (Prompts section) |
+| `{{story_txt}}` | The new passage to summarize. Each line starts with the speaker's name (e.g. `Seraphina:`), or `Player:` / `Assistant:` if **Label speakers by name** is off (Prompts section; on for new installs, off for installs updated from before 5.6) |
 
 The instruction: *"Summarize only necessary elements to coherently continue the Prior Context. Exclude anything already covered."*
 
