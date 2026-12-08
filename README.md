@@ -294,7 +294,9 @@ Summaryception can use different backends for summarization, independent of your
 - **Force Summarize** — Summarize every turn past the verbatim limit now, even while paused
 - **Stop** — Abort any running summarization, progress saved
 - **Repair Orphans** — Find assistant messages left hidden without a Summaryception marker (for example after an interrupted run) and, after you confirm, unhide them. Comments and tool-call records are never touched; messages you hid yourself look the same as orphans, so check the list it shows
-- **Slash Commands** — `/sc-status` (layer status), `/sc-preview` (the block that would be injected), `/sc-clear` (clear this chat's memory and unghost its messages)
+- **Pin Messages** — The 📌 button on a message (or `/sc-pin [index]`) keeps it visible forever. A pinned message is still summarized with its neighbours, so memory stays complete, but it stays in the prompt word for word and doesn't count toward your verbatim turns. Unpinning (`/sc-unpin [index]`) hides it again if it's already been summarized
+- **Deleting Messages** — Delete messages normally and Summaryception follows: snippets whose turns are all gone are removed, snippets that lost some of their turns are re-summarized in place, and everything after shifts to match. Turns already merged into a deeper layer can't be unpicked from it; edit that snippet in the Snippet Browser if needed. Inserting messages mid-chat (e.g. `/sendas at=`) is handled too
+- **Slash Commands** — `/sc-status` (layer status), `/sc-preview` (the block that would be injected), `/sc-clear` (clear this chat's memory and unghost its messages), `/sc-pin` / `/sc-unpin` (pin or unpin a message; defaults to the last one)
 
 ---
 

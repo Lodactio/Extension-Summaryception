@@ -490,3 +490,15 @@
 .sc-settings .sc-disabled {
     opacity: 0.45;
 }
+
+/* ─── Pinned messages ─────────────────────────────────────────────── */
+
+.mes .sc-pin-button.sc-pin-active {
+    color: var(--golden, #e8b339);
+    opacity: 1;
+}
+
+.mes.sc-pinned .mes_block {
+    border-left: 2px solid var(--golden, #e8b339);
+    padding-left: 6px;
+}
