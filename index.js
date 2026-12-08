@@ -49,12 +49,9 @@ const TUNING = Object.freeze({
     ghostProgressInterval:    10,       // update toast every N messages during ghost/unghost
     repairProgressInterval:   5,        // update toast every N messages during repair scan
 
-    // ── Injection Position ─────────────────────────────────────────
-    // setExtensionPrompt(name, text, position, depth, scan, role)
-    injectionPosition:        1,        // 0 = system prompt, 1 = in-chat
-    injectionDepth:           12,       // messages from generation point
-    injectionScan:            false,    // watched by World Info?
-    injectionRole:            1,        // 0 = system, 1 = user, 2 = assistant
+    // ── Injection Placement ────────────────────────────────────────
+    // Position, depth, role and WI scan are user settings (see defaultSettings).
+    injectionDepthMax:        100,      // upper bound for the depth input
 
     // ── Toast Durations (ms) ───────────────────────────────────────
     // Named by intent so you can tune notification verbosity in one place.
@@ -120,6 +117,16 @@ Write in short phrases, no more than 20; output must be a single line:`,
     lastCustomPrompt: '',          // Auto-saved when switching away from custom
     pauseSummarization: false,  // true = stop processing, keep injecting
     disableGhosting: false,  // true = mark as summarized but don't hide messages
+
+    // ─── Injection Placement ─────────────────────────────────────
+    // Default (in-chat, depth 12, user role) balances prompt caching against model
+    // attention: only the last ~12 messages are re-processed when the summary changes,
+    // and the block sits close enough to the end that small models still use it
+    // without it crowding out the latest turns.
+    injectionPosition: 'in_chat',   // 'in_chat' | 'after_main' | 'before_main'
+    injectionDepth: 12,             // in-chat only: messages back from the newest one
+    injectionRole: 'user',          // in-chat only: 'system' | 'user' | 'assistant'
+    injectionScan: false,           // let World Info scan the summary text for keywords
 
     stripPatterns: [
         '<|channel>thought',
@@ -1520,32 +1527,58 @@ function assembleSummaryBlock() {
 
 // ─── Injection via setExtensionPrompt ────────────────────────────────
 
+// SillyTavern's extension_prompt_types / extension_prompt_roles values.
+const INJECTION_POSITIONS = Object.freeze({
+    after_main:  0,   // IN_PROMPT — after the main prompt / story string
+    in_chat:     1,   // IN_CHAT — inside the chat history at a depth
+    before_main: 2,   // BEFORE_PROMPT — before the main prompt
+});
+
+const INJECTION_ROLES = Object.freeze({
+    system:    0,
+    user:      1,
+    assistant: 2,
+});
+
+/** Resolve the user's placement settings into setExtensionPrompt arguments. */
+function getInjectionPlacement() {
+    const s = getSettings();
+    const position = INJECTION_POSITIONS[s.injectionPosition] ?? INJECTION_POSITIONS[defaultSettings.injectionPosition];
+    const rawDepth = parseInt(s.injectionDepth, 10);
+    const depth = Number.isFinite(rawDepth)
+        ? Math.min(Math.max(rawDepth, 0), TUNING.injectionDepthMax)
+        : defaultSettings.injectionDepth;
+    const role = INJECTION_ROLES[s.injectionRole] ?? INJECTION_ROLES[defaultSettings.injectionRole];
+    const scan = !!s.injectionScan;
+    return { position, depth, role, scan };
+}
+
 let _lastInjected = '';
+let _lastPlacementKey = '';
 
 function updateInjection() {
     try {
         const { setExtensionPrompt } = SillyTavern.getContext();
         const s = getSettings();
+        const { position, depth, role, scan } = getInjectionPlacement();
+        const placementKey = `${position}|${depth}|${role}|${scan}`;
 
         if (!s.enabled) {
             if (_lastInjected !== '') {
-                setExtensionPrompt(MODULE_NAME, '',
-                    TUNING.injectionPosition, TUNING.injectionDepth,
-                    TUNING.injectionScan, TUNING.injectionRole);
+                setExtensionPrompt(MODULE_NAME, '', position, depth, scan, role);
                 _lastInjected = '';
             }
             return;
         }
 
-        const summaryBlock = assembleSummaryBlock();
-        if (summaryBlock === _lastInjected) return;
+        const summaryBlock = assembleSummaryBlock() || '';
+        if (summaryBlock === _lastInjected && placementKey === _lastPlacementKey) return;
 
-        setExtensionPrompt(MODULE_NAME, summaryBlock || '',
-            TUNING.injectionPosition, TUNING.injectionDepth,
-            TUNING.injectionScan, TUNING.injectionRole);
-        _lastInjected = summaryBlock || '';
+        setExtensionPrompt(MODULE_NAME, summaryBlock, position, depth, scan, role);
+        _lastInjected = summaryBlock;
+        _lastPlacementKey = placementKey;
 
-        log(`Injection updated: ${(summaryBlock || '').length} chars`);
+        log(`Injection updated: ${summaryBlock.length} chars (position=${s.injectionPosition}, depth=${depth}, role=${s.injectionRole}, scan=${scan})`);
     } catch (e) {
         log('updateInjection error:', e);
     }
@@ -1697,6 +1730,11 @@ function updateUI() {
         $('#sc_prompt_preset').val(s.promptPreset);
         $('#sc_debug_mode').prop('checked', s.debugMode);
         $('#sc_trace_mode').prop('checked', s.traceMode);
+        $('#sc_injection_position').val(s.injectionPosition);
+        $('#sc_injection_depth').val(s.injectionDepth);
+        $('#sc_injection_role').val(s.injectionRole);
+        $('#sc_injection_scan').prop('checked', s.injectionScan);
+        updateInjectionPlacementUI();
         updateTraceAvailability();
         $('#sc_strip_patterns').val((s.stripPatterns || []).join('\n'));
         $('#sc_summarizer_response_length').val(s.summarizerResponseLength || 0);
@@ -2054,6 +2092,49 @@ function bindUIEvents() {
     $(document).on('change', '#sc_trace_mode', function () {
         getSettings().traceMode = $(this).prop('checked');
         saveSettings();
+    });
+
+    // ── Injection placement ──
+    $(document).on('change', '#sc_injection_position', function () {
+        getSettings().injectionPosition = $(this).val();
+        saveSettings();
+        updateInjectionPlacementUI();
+        updateInjection();
+    });
+
+    $(document).on('change', '#sc_injection_depth', function () {
+        const raw = parseInt($(this).val(), 10);
+        const depth = Number.isFinite(raw)
+            ? Math.min(Math.max(raw, 0), TUNING.injectionDepthMax)
+            : defaultSettings.injectionDepth;
+        $(this).val(depth);
+        getSettings().injectionDepth = depth;
+        saveSettings();
+        updateInjection();
+    });
+
+    $(document).on('change', '#sc_injection_role', function () {
+        getSettings().injectionRole = $(this).val();
+        saveSettings();
+        updateInjection();
+    });
+
+    $(document).on('change', '#sc_injection_scan', function () {
+        getSettings().injectionScan = $(this).prop('checked');
+        saveSettings();
+        updateInjection();
+    });
+
+    $(document).on('click', '#sc_injection_restore', function () {
+        const s = getSettings();
+        s.injectionPosition = defaultSettings.injectionPosition;
+        s.injectionDepth = defaultSettings.injectionDepth;
+        s.injectionRole = defaultSettings.injectionRole;
+        s.injectionScan = defaultSettings.injectionScan;
+        saveSettings();
+        updateInjection();
+        updateUI();
+        toastr.success('Injection placement restored to the recommended default.', 'Summaryception', { timeOut: TUNING.toastMedium });
     });
 
     $(document).on('click', '#sc_repair', async function () {
@@ -2449,7 +2530,7 @@ function bindUIEvents() {
     $(document).on('click', '#sc_reset_defaults', function () {
         if (!confirm(
             'Reset settings to defaults?\n\n' +
-            'This will reset sliders, prompts, injection template, and strip patterns.\n' +
+            'This will reset sliders, prompts, injection placement and template, and strip patterns.\n' +
             'It will NOT clear your summary memory or connection settings.'
         )) return;
 
@@ -2467,6 +2548,13 @@ function bindUIEvents() {
         s.summarizerUserPrompt = defaultSettings.summarizerUserPrompt;
         s.promptPreset = defaultSettings.promptPreset;
         s.injectionTemplate = defaultSettings.injectionTemplate;
+
+        // Reset injection placement
+        s.injectionPosition = defaultSettings.injectionPosition;
+        s.injectionDepth = defaultSettings.injectionDepth;
+        s.injectionRole = defaultSettings.injectionRole;
+        s.injectionScan = defaultSettings.injectionScan;
+
         s.stripPatterns = [...defaultSettings.stripPatterns];
         s.summarizerResponseLength = defaultSettings.summarizerResponseLength;
 
@@ -2479,7 +2567,7 @@ function bindUIEvents() {
         updateUI();
 
         toastr.success(
-            'Advanced settings reset to defaults. Connection settings and summary memory were preserved.',
+            'Settings reset to defaults. Connection settings and summary memory were preserved.',
             'Summaryception',
             { timeOut: TUNING.toastLong }
         );
@@ -2616,6 +2704,11 @@ function updateConnectionSubPanels(source) {
     if (responseLengthRow) {
         responseLengthRow.style.display = (source === 'default' || source === 'profile') ? '' : 'none';
     }
+}
+
+function updateInjectionPlacementUI() {
+    const inChat = $('#sc_injection_position').val() === 'in_chat';
+    $('#sc_injection_in_chat_options').toggle(inChat);
 }
 
 function updateTraceAvailability() {

@@ -198,6 +198,19 @@ All settings are adjustable from the SillyTavern Extensions panel:
 | Snippets per Promotion | 3 | How many snippets merge on promotion |
 | Max Layers | 5 | Maximum recursion depth |
 
+### Injection Placement
+
+The **📍 Injection** section controls where the summary block is placed in the prompt:
+
+| Setting | Default | Options |
+|---|---|---|
+| Position | In-chat @ depth | In-chat @ depth, After main prompt, Before main prompt |
+| Depth | 12 | Messages back from the newest one (in-chat only, 0–100) |
+| Role | User | User, System, Assistant (in-chat only) |
+| World Info scan | Off | Let lorebook keywords in the summary trigger entries |
+
+The default balances prompt caching against model attention. When the summary updates, only the ~12 messages after it are re-processed, so large hosted models keep good cache hits and small local models re-process little. It also sits close enough to the end to be used without crowding out the latest turns. Use **Restore Recommended Placement** to return to it.
+
 ### Prompt Presets
 
 | Preset | Best For | Focus |
@@ -206,12 +219,12 @@ All settings are adjustable from the SillyTavern Extensions panel:
 | **Game State** | Roguelites, strategy, mechanical games | Plot points, quests, locations, interactables, state changes |
 | **Custom** | Your own prompt | Whatever you write |
 
-Select a preset from the dropdown in Summary Prompts, or edit the prompt directly — it auto-switches to Custom.
+Select a preset from the dropdown in Prompts, or edit the prompt directly — it auto-switches to Custom.
 
 Plus fully customizable:
 - 📝 Summarizer system prompt
 - 📝 Summarizer user prompt (with `{{player_name}}`, `{{context_str}}`, `{{story_txt}}` variables)
-- 📝 Injection wrapper template
+- 📝 Injection wrapper template (in the Injection section)
 
 ---
 

@@ -306,6 +306,94 @@
             </div>
 
             <!-- ═══════════════════════════════════════════════════════════
+                 📍 Injection — where and how the summary enters the prompt
+                 ═══════════════════════════════════════════════════════════ -->
+            <div class="inline-drawer sc-group">
+                <div class="inline-drawer-toggle inline-drawer-header">
+                    <b>📍 Injection</b>
+                    <div class="inline-drawer-icon fa-solid fa-circle-chevron-down down"></div>
+                </div>
+                <div class="inline-drawer-content">
+
+                    <div class="sc-note">
+                        <span class="fa-solid fa-info-circle"></span>
+                        <small>
+                            The default (<b>In-chat, depth 12, User</b>) balances prompt caching against model attention.
+                            When the summary changes, only the messages after it are re-processed, so large hosted models keep good
+                            cache hits and small local models re-process little. It is also close enough to the end to be used,
+                            without crowding out the latest turns.
+                        </small>
+                    </div>
+
+                    <div class="sc-row">
+                        <label for="sc_injection_position">
+                            <span>Position</span>
+                        </label>
+                        <select id="sc_injection_position" class="text_pole">
+                            <option value="in_chat">In-chat @ depth (recommended)</option>
+                            <option value="after_main">After main prompt / story string</option>
+                            <option value="before_main">Before main prompt / story string</option>
+                        </select>
+                        <small class="sc-hint">
+                            Main-prompt positions sit at the very top of the prompt: every summary update changes the prompt from there on,
+                            so less of it can be reused from cache. They keep the summary out of the conversation itself.
+                        </small>
+                    </div>
+
+                    <div id="sc_injection_in_chat_options" class="sc-sub-panel">
+                        <div class="sc-row">
+                            <label for="sc_injection_depth">
+                                <span>Depth</span>
+                                <small class="sc-hint">
+                                    Messages back from the newest one. 0 = after the last message.
+                                    Lower = stronger influence and less to re-process on updates, but more intrusive for small models.
+                                    Higher = further from the model's focus. Deeper than the chat puts it at the top of the history.
+                                </small>
+                            </label>
+                            <input id="sc_injection_depth" type="number" class="text_pole" min="0" max="100" step="1" />
+                        </div>
+
+                        <div class="sc-row">
+                            <label for="sc_injection_role">
+                                <span>Role</span>
+                                <small class="sc-hint">Which speaker the block is sent as. Some APIs merge or reject extra system messages mid-chat.</small>
+                            </label>
+                            <select id="sc_injection_role" class="text_pole">
+                                <option value="user">User (recommended)</option>
+                                <option value="system">System</option>
+                                <option value="assistant">Assistant</option>
+                            </select>
+                        </div>
+                    </div>
+
+                    <div class="sc-row">
+                        <label class="checkbox_label" for="sc_injection_scan">
+                            <input type="checkbox" id="sc_injection_scan" />
+                            <span>Let World Info scan the summary</span>
+                        </label>
+                        <small class="sc-hint">Lorebook keywords that appear in the summary can trigger entries.</small>
+                    </div>
+
+                    <div class="sc-button-row">
+                        <button id="sc_injection_restore" class="menu_button" title="In-chat, depth 12, User, no World Info scan">
+                            <i class="fa-solid fa-arrow-rotate-left"></i> Restore Recommended Placement
+                        </button>
+                    </div>
+
+                    <hr class="sc-divider" />
+
+                    <div class="sc-row">
+                        <label for="sc_injection_template">
+                            <span>Injection Wrapper Template</span>
+                            <small class="sc-hint">Wraps the assembled block. Use <code>{{summary}}</code> for the combined text.</small>
+                        </label>
+                        <textarea id="sc_injection_template" class="text_pole sc-textarea" rows="3"></textarea>
+                    </div>
+
+                </div>
+            </div>
+
+            <!-- ═══════════════════════════════════════════════════════════
                  ✏️ Prompts
                  ═══════════════════════════════════════════════════════════ -->
             <div class="inline-drawer sc-group">
@@ -384,15 +472,7 @@
 
                     <hr class="sc-divider" />
 
-                    <h4 class="sc-section-title">Output</h4>
-
-                    <div class="sc-row">
-                        <label for="sc_injection_template">
-                            <span>Injection Wrapper Template</span>
-                            <small class="sc-hint">Wraps the assembled block. Use <code>{{summary}}</code> for the combined text.</small>
-                        </label>
-                        <textarea id="sc_injection_template" class="text_pole sc-textarea" rows="3"></textarea>
-                    </div>
+                    <h4 class="sc-section-title">Output Cleanup</h4>
 
                     <div class="sc-row">
                         <label for="sc_strip_patterns">
@@ -430,7 +510,7 @@
                         <button id="sc_repair" class="menu_button" title="Unhide assistant messages left hidden without a Summaryception marker">
                             <i class="fa-solid fa-wrench"></i> Repair Orphans
                         </button>
-                        <button id="sc_reset_defaults" class="menu_button" title="Reset pacing, prompts and output settings. Memory and connection are kept.">
+                        <button id="sc_reset_defaults" class="menu_button" title="Reset pacing, injection, prompts and output settings. Memory and connection are kept.">
                             <i class="fa-solid fa-arrow-rotate-left"></i> Reset to Defaults
                         </button>
                     </div>
