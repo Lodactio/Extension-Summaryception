@@ -129,11 +129,11 @@ Raise **Max Snippets per Layer** to trade tokens for detail: at 30 per layer, th
 Summaryception never deletes your messages. Summarized turns are **ghosted** — hidden from the LLM context but fully visible and readable in your chat UI. Scroll up anytime to read the original prose.
 
 - 👻 Ghosting uses SillyTavern's native `/hide`, so ghosted messages show the usual hidden-message ghost icon
-- Messages you hid yourself before they were summarized are skipped, not marked as ghosted
-- Clear Memory unghosts everything Summaryception hid. It unhides the whole summarized range in one command, so messages you hid yourself inside that range become visible again
+- Messages you hid yourself, `/comment` notes and tool-call records are never marked as ghosted
+- Clear Memory unhides only what Summaryception hid; everything else that was hidden stays hidden
 - Your chat file is never modified destructively
 
-Using another extension that also hides or manages messages (QVink, MemoryBooks, etc.)? Turn on **Disable Message Hiding**: turns are still summarized and kept out of the LLM context, but are no longer hidden in the chat.
+Using another extension that also hides or manages messages (QVink, MemoryBooks, etc.)? Turn on **Disable Message Hiding**: newly summarized turns stay visible in the chat, and Summaryception leaves them out of the prompt as it is built, so the model sees the summary instead. Messages that were already hidden stay hidden.
 
 ---
 
@@ -286,7 +286,7 @@ Summaryception can use different backends for summarization, independent of your
 - **Export/Import** — Save and restore the current chat's memory as JSON
 - **Force Summarize** — Summarize every turn past the verbatim limit now, even while paused
 - **Stop** — Abort any running summarization, progress saved
-- **Repair Orphans** — Unhide assistant messages left hidden without a Summaryception marker (for example after an interrupted run)
+- **Repair Orphans** — Find assistant messages left hidden without a Summaryception marker (for example after an interrupted run) and, after you confirm, unhide them. Comments and tool-call records are never touched; messages you hid yourself look the same as orphans, so check the list it shows
 - **Slash Commands** — `/sc-status` (layer status), `/sc-preview` (the block that would be injected), `/sc-clear` (clear this chat's memory and unghost its messages)
 
 ---

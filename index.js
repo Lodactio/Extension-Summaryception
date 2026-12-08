@@ -427,57 +427,85 @@ async function ghostMessage(messageIndex) {
     log(`Ghosted message at index ${messageIndex}${s.disableGhosting ? ' (hiding disabled)' : ''}`);
 }
 
+/**
+ * Split sorted indices into contiguous [start, end] runs.
+ * @param {number[]} indices - Ascending message indices
+ * @returns {Array<[number, number]>}
+ */
+function toContiguousRuns(indices) {
+    const runs = [];
+    for (const idx of indices) {
+        const last = runs[runs.length - 1];
+        if (last && idx === last[1] + 1) {
+            last[1] = idx;
+        } else {
+            runs.push([idx, idx]);
+        }
+    }
+    return runs;
+}
+
+/**
+ * Undo Summaryception's ghosting for this chat.
+ *
+ * Only messages carrying our own `sc_ghosted` marker are touched. Anything else
+ * that is hidden (`is_system`) stays hidden: messages the user hid by hand,
+ * /comment notes, tool-invocation records. SillyTavern's /unhide clears
+ * `is_system` on every message in its range, so we unhide contiguous runs of our
+ * own messages instead of one min–max range.
+ *
+ * The marker lives on the message itself, so it stays correct when messages are
+ * deleted and indices shift; `store.ghostedIndices` is not used here.
+ */
 async function unghostAllMessages() {
     const { chat } = SillyTavern.getContext();
     const store = getChatStore();
 
-    // Collect indices to unhide
-    const toUnhide = store.ghostedIndices && store.ghostedIndices.length > 0
-    ? [...store.ghostedIndices]
-    : [];
-
-    // Fallback for older saves
-    if (toUnhide.length === 0) {
-        for (let i = 0; i < chat.length; i++) {
-            if (chat[i]?.extra?.sc_ghosted) {
-                toUnhide.push(i);
-            }
-        }
+    const ours = [];
+    for (let i = 0; i < chat.length; i++) {
+        if (chat[i]?.extra?.sc_ghosted) ours.push(i);
     }
 
-    if (toUnhide.length === 0) return;
+    store.ghostedIndices = [];
+    if (ours.length === 0) return;
+
+    // Only messages that are actually hidden need /unhide (with Disable Message
+    // Hiding on, ours may never have been hidden).
+    const toUnhide = ours.filter(i => chat[i].is_system);
 
     // ── Clear metadata first ──
-    for (const idx of toUnhide) {
-        if (idx >= 0 && idx < chat.length && chat[idx]?.extra?.sc_ghosted) {
-            delete chat[idx].extra.sc_ghosted;
-        }
+    for (const i of ours) {
+        delete chat[i].extra.sc_ghosted;
     }
 
-    // ── Single range-based /unhide ──
-    // Find the contiguous range (or use min-max for simplicity;
-    // /unhide on already-unhidden messages is a no-op)
-    const minIdx = Math.min(...toUnhide);
-    const maxIdx = Math.max(...toUnhide);
+    if (toUnhide.length === 0) {
+        log(`Unghosted ${ours.length} messages (none were hidden)`);
+        return;
+    }
 
+    const runs = toContiguousRuns(toUnhide);
     const progressToast = toastr.info(
-        `Unhiding messages ${minIdx}–${maxIdx}...`,
+        `Unhiding ${toUnhide.length} messages...`,
         'Summaryception — Clearing',
         { timeOut: 0, extendedTimeOut: 0, tapToDismiss: false }
     );
 
     try {
-        await SillyTavern.getContext().executeSlashCommandsWithOptions(
-            `/unhide ${minIdx}-${maxIdx}`,
-            { showOutput: false }
-        );
-    } catch (e) {
-        log(`Failed to unhide range ${minIdx}-${maxIdx}:`, e);
+        for (const [start, end] of runs) {
+            try {
+                await SillyTavern.getContext().executeSlashCommandsWithOptions(
+                    start === end ? `/unhide ${start}` : `/unhide ${start}-${end}`,
+                    { showOutput: false }
+                );
+            } catch (e) {
+                log(`Failed to unhide range ${start}-${end}:`, e);
+            }
+        }
+    } finally {
+        toastr.clear(progressToast);
     }
 
-    store.ghostedIndices = [];
-    toastr.clear(progressToast);
-    log(`Unghosted ${toUnhide.length} messages via range command`);
+    log(`Unghosted ${ours.length} messages; unhid ${toUnhide.length} in ${runs.length} range command(s)`);
 }
 
 // ─── REPLACE ghostMessagesUpTo() ─────────────────────────────────────
@@ -1584,6 +1612,31 @@ function updateInjection() {
     }
 }
 
+// ─── Generation Interceptor ──────────────────────────────────────────
+
+/**
+ * Registered in manifest.json as `generate_interceptor`. SillyTavern calls it with
+ * the chat array it is about to build the prompt from (shallow copies; hidden
+ * messages already removed). With Disable Message Hiding on, summarized messages
+ * are not hidden, so drop them here: the summary block already stands in for them.
+ * Removing entries from this array does not change the chat itself.
+ *
+ * @param {object[]} chat - Messages for this generation; modified in place
+ */
+globalThis.summaryceptionGenerateInterceptor = function (chat) {
+    const s = getSettings();
+    if (!s.enabled || !s.disableGhosting) return;
+
+    let removed = 0;
+    for (let i = chat.length - 1; i >= 0; i--) {
+        if (chat[i]?.extra?.sc_ghosted) {
+            chat.splice(i, 1);
+            removed++;
+        }
+    }
+    if (removed > 0) log(`Interceptor: left ${removed} summarized messages out of the prompt (hiding disabled)`);
+};
+
 // ─── Event Handlers ──────────────────────────────────────────────────
 
 function onMessageReceived(messageIndex) {
@@ -2035,7 +2088,7 @@ function bindUIEvents() {
 
         if ($(this).prop('checked')) {
             toastr.info(
-                'Message hiding disabled. Summarized messages will remain visible but still be excluded from LLM context via the sc_ghosted flag.',
+                'Message hiding disabled. Newly summarized messages will stay visible in the chat but are still left out of the prompt. Messages already hidden stay hidden.',
                 'Summaryception',
                 { timeOut: TUNING.toastLonger }
             );
@@ -2139,61 +2192,75 @@ function bindUIEvents() {
 
     $(document).on('click', '#sc_repair', async function () {
         const { chat } = SillyTavern.getContext();
-        let repaired = 0;
 
+        // An orphan is a message Summaryception hid whose sc_ghosted marker was lost
+        // (e.g. an older version, or an interrupted Clear Memory). It looks exactly like
+        // a message the user hid by hand, so ask before unhiding. Messages that are
+        // hidden by design are never candidates: /comment and other typed system
+        // messages, and tool-invocation records.
+        const candidates = [];
+        for (let i = 0; i < chat.length; i++) {
+            const m = chat[i];
+            const isHiddenByDesign = !!m.extra?.type || Array.isArray(m.extra?.tool_invocations) || !!m.extra?.isSmallSys;
+            if (m.is_system
+                && !m.is_user
+                && !m.extra?.sc_ghosted
+                && !isHiddenByDesign
+                && m.mes
+                && m.mes.trim().length > 0) {
+                candidates.push(i);
+            }
+        }
+
+        if (candidates.length === 0) {
+            toastr.info('No orphaned messages found.', 'Summaryception', { timeOut: TUNING.toastMedium });
+            return;
+        }
+
+        const preview = candidates.slice(0, 10).map(i => `#${i}`).join(', ') + (candidates.length > 10 ? ', …' : '');
+        if (!confirm(
+            `Found ${candidates.length} hidden assistant message(s) that Summaryception has not marked as summarized: ${preview}.\n\n` +
+            'These may be left over from an older version or an interrupted run, but messages you hid yourself look the same.\n\n' +
+            'Unhide all of them?'
+        )) return;
+
+        let repaired = 0;
         const progressToast = toastr.info(
-            'Scanning for orphaned messages...',
+            'Unhiding orphaned messages...',
             'Summaryception — Repair',
             { timeOut: 0, extendedTimeOut: 0, tapToDismiss: false }
         );
 
-        for (let i = 0; i < chat.length; i++) {
-            const m = chat[i];
+        for (const i of candidates) {
+            try {
+                await SillyTavern.getContext().executeSlashCommandsWithOptions(`/unhide ${i}`, { showOutput: false });
+            } catch (e) {
+                log(`Repair: failed to unhide ${i}:`, e);
+            }
+            chat[i].is_system = false;
+            repaired++;
 
-            const isStuckHidden = (m.is_system || m.is_hidden)
-            && !m.is_user
-            && !m.extra?.sc_ghosted
-            && m.mes
-            && m.mes.trim().length > 0;
-
-            if (isStuckHidden) {
-                try {
-                    await SillyTavern.getContext().executeSlashCommandsWithOptions(`/unhide ${i}`, { showOutput: false });
-                } catch (e) {
-                    log(`Repair: failed to unhide ${i}:`, e);
-                }
-
-                m.is_system = false;
-                delete m.is_hidden;
-
-                repaired++;
-
-                if (repaired % TUNING.repairProgressInterval === 0) {
-                    $(progressToast).find('.toast-message').text(
-                        `Repairing: found ${repaired} orphaned messages...`
-                    );
-                }
+            if (repaired % TUNING.repairProgressInterval === 0) {
+                $(progressToast).find('.toast-message').text(
+                    `Repairing: unhid ${repaired} of ${candidates.length} messages...`
+                );
             }
         }
 
         toastr.clear(progressToast);
 
-        if (repaired > 0) {
-            try {
-                const ctx = SillyTavern.getContext();
-                if (ctx.saveChat) await ctx.saveChat();
-            } catch (e) {
-                log('Could not save chat:', e);
-            }
-            updateUI();
-            toastr.success(
-                `Repaired ${repaired} orphaned messages. They are now visible to the summarizer again.`,
-                'Summaryception',
-                { timeOut: TUNING.toastLonger }
-            );
-        } else {
-            toastr.info('No orphaned messages found.', 'Summaryception', { timeOut: TUNING.toastMedium });
+        try {
+            const ctx = SillyTavern.getContext();
+            if (ctx.saveChat) await ctx.saveChat();
+        } catch (e) {
+            log('Could not save chat:', e);
         }
+        updateUI();
+        toastr.success(
+            `Unhid ${repaired} orphaned message${repaired === 1 ? '' : 's'}. They are visible to the summarizer again.`,
+            'Summaryception',
+            { timeOut: TUNING.toastLonger }
+        );
     });
 
     $(document).on('click', '#sc_clear_memory', async function () {
