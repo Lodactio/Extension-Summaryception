@@ -1,5 +1,5 @@
 /**
- * Summaryception v5.5.4 — Layered Recursive Summarization for SillyTavern
+ * Summaryception v5.6.0 — Layered Recursive Summarization for SillyTavern
  *
  * NON-DESTRUCTIVE: Uses SillyTavern's native /hide and /unhide commands
  * to exclude summarized messages from LLM context while keeping them
@@ -120,6 +120,7 @@ Write in short phrases, no more than 20; output must be a single line:`,
     lastCustomPrompt: '',          // Auto-saved when switching away from custom
     pauseSummarization: false,  // true = stop processing, keep injecting
     disableGhosting: false,  // true = mark as summarized but don't hide messages
+    useSpeakerNames: true,   // true = label passage lines with character/persona names; false = "Player"/"Assistant"
 
     // ─── Injection Placement ─────────────────────────────────────
     // Default (in-chat, depth 12, user role) keeps the block close enough to the latest
@@ -663,6 +664,7 @@ function getVisibleAssistantTurns(chat) {
  */
 function buildPassageFromRange(chat, startIdx, endIdx) {
     const lines = [];
+    const useNames = getSettings().useSpeakerNames !== false;
     for (let i = startIdx; i <= endIdx; i++) {
         const m = chat[i];
         if (!m) continue;
@@ -677,7 +679,10 @@ function buildPassageFromRange(chat, startIdx, endIdx) {
         // Label speakers with their real names so the summarizer attributes
         // dialogue to the right person instead of collapsing everyone into
         // "assistant". Falls back to the generic labels if a name is missing.
-        const speaker = m.is_user ? (m.name || getPlayerName()) : (m.name || 'Assistant');
+        // Toggle off for the original generic labels.
+        const speaker = useNames
+            ? (m.is_user ? (m.name || getPlayerName()) : (m.name || 'Assistant'))
+            : (m.is_user ? 'Player' : 'Assistant');
 
         lines.push(`${speaker}: ${m.mes.trim()}`);
     }
@@ -1792,6 +1797,7 @@ function updateUI() {
         $('#sc_enabled').prop('checked', s.enabled);
         $('#sc_pause_summarization').prop('checked', s.pauseSummarization);
         $('#sc_disable_ghosting').prop('checked', s.disableGhosting);
+        $('#sc_use_speaker_names').prop('checked', s.useSpeakerNames !== false);
         $('#sc_verbatim_turns').val(s.verbatimTurns);
         $('#sc_verbatim_turns_val').text(s.verbatimTurns);
         $('#sc_turns_per_summary').val(s.turnsPerSummary);
@@ -2120,6 +2126,11 @@ function bindUIEvents() {
                 { timeOut: TUNING.toastMedium }
             );
         }
+    });
+
+    $(document).on('change', '#sc_use_speaker_names', function () {
+        getSettings().useSpeakerNames = $(this).prop('checked');
+        saveSettings();
     });
 
     $(document).on('change', '#sc_disable_ghosting', function () {
@@ -2991,6 +3002,6 @@ async function fetchProfilesFallback(selectElement, currentValue) {
     eventSource.on(event_types.APP_READY, () => {
         updateInjection();
         updateUI();
-        console.log(LOG_PREFIX, 'v5.5.4 loaded. Connection Settings available');
+        console.log(LOG_PREFIX, 'v5.6.0 loaded. Connection Settings available');
     });
 })();

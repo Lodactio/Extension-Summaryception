@@ -475,6 +475,14 @@
                         <textarea id="sc_summarizer_user_prompt" class="text_pole sc-textarea sc-textarea-tall" rows="10"></textarea>
                     </div>
 
+                    <div class="sc-row">
+                        <label class="checkbox_label" for="sc_use_speaker_names">
+                            <input type="checkbox" id="sc_use_speaker_names" />
+                            <span>Label speakers by name</span>
+                        </label>
+                        <small class="sc-hint">Lines in <code>{{story_txt}}</code> start with the character or persona name (e.g. <code>Seraphina:</code>). Turn off for generic <code>Player:</code> / <code>Assistant:</code> labels.</small>
+                    </div>
+
                     <hr class="sc-divider" />
 
                     <h4 class="sc-section-title">Output Cleanup</h4>
