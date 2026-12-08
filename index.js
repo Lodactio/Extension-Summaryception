@@ -889,6 +889,7 @@ async function callSummarizer(storyTxt, contextStr) {
     const { signal } = currentAbortController;
 
     let lastError = null;
+    let attemptsMade = 0;
 
     try {
         for (let attempt = 0; attempt <= RETRY_CONFIG.maxRetries; attempt++) {
@@ -900,6 +901,7 @@ async function callSummarizer(storyTxt, contextStr) {
                 return '';
             }
 
+            attemptsMade = attempt + 1;
             try {
                 if (attempt > 0) {
                     log(`Retry attempt ${attempt}/${RETRY_CONFIG.maxRetries}`);
@@ -995,9 +997,13 @@ async function callSummarizer(storyTxt, contextStr) {
         }
 
         const status = lastError?.status || lastError?.response?.status || '';
-        console.error(LOG_PREFIX, 'Summarization failed after all retries:', lastError);
+        const retriesUsed = Math.max(0, attemptsMade - 1);
+        const failedHow = retriesUsed > 0
+            ? `after ${retriesUsed} ${retriesUsed === 1 ? 'retry' : 'retries'}`
+            : `(not retryable${lastError?.message ? `: ${lastError.message}` : ''})`;
+        console.error(LOG_PREFIX, `Summarization failed ${failedHow}:`, lastError);
         toastr.error(
-            `Summarization failed after ${RETRY_CONFIG.maxRetries} retries${status ? ` (${status})` : ''}. Batch skipped — will retry on next trigger.`,
+            `Summarization failed ${failedHow}${status ? ` (${status})` : ''}. Batch skipped — will retry on next trigger.`,
             'Summaryception',
             { timeOut: TUNING.toastError }
         );
