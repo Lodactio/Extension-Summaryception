@@ -224,6 +224,7 @@ All settings are in the SillyTavern Extensions panel under **🧠 Summaryception
 | Setting | Default | Description |
 |---|---|---|
 | Pause Summarization | Off | Stops summarizing new turns but keeps injecting existing memory, so the prompt stays cache-friendly. Force Summarize still works while paused |
+| Quiet Notifications | Off | Hides the routine pop-ups from automatic summarization (summarizing, saved, layer promotions, retries). Errors, and pop-ups that answer something you clicked, still show |
 | Disable Message Hiding | Off | Summarize and exclude turns from context without hiding them in the chat (see [Ghost Mode](#-non-destructive-ghost-mode)) |
 | Summarizer Response Length | 0 | Max response tokens for the Default and Connection Profile sources. 0 = your preset's value (Default) or 4096 (Connection Profile). OpenAI Compatible has its own Max Tokens field |
 | Debug Mode / Trace Mode | Off | Verbose browser-console logging; Trace needs Debug on |

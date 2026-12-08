@@ -119,6 +119,7 @@ Write in short phrases, no more than 20; output must be a single line:`,
     savedCustomPrompts: {},        // { name: promptText } — named custom prompt slots
     lastCustomPrompt: '',          // Auto-saved when switching away from custom
     pauseSummarization: false,  // true = stop processing, keep injecting
+    quietNotifications: false,  // true = hide routine progress toasts from automatic summarization; errors still show
     disableGhosting: false,  // true = mark as summarized but don't hide messages
     useSpeakerNames: true,   // true = label passage lines with character/persona names; false = "Player"/"Assistant"
 
@@ -252,6 +253,15 @@ function isRetryableError(error) {
     if (msg.includes('overloaded')) return true;
     if (msg.includes('capacity')) return true;
     return false;
+}
+
+/**
+ * Toast for routine progress from automatic summarization. Suppressed when
+ * Quiet Notifications is on; errors and responses to user actions use toastr directly.
+ */
+function routineToast(level, ...args) {
+    if (getSettings().quietNotifications) return null;
+    return toastr[level](...args);
 }
 
 function log(...args) {
@@ -1145,7 +1155,7 @@ async function callSummarizer(storyTxt, contextStr) {
 
                 console.warn(LOG_PREFIX, `Attempt ${attempt + 1} failed (${status}). Retrying in ${delaySec}s...`, err.message || err);
 
-                toastr.warning(
+                routineToast('warning',
                     `API error (${status}). Retrying in ${delaySec}s... (${attempt + 1}/${RETRY_CONFIG.maxRetries})`,
                     'Summaryception',
                     { timeOut: delay }
@@ -1310,7 +1320,7 @@ async function summarizeOneBatch(visibleTurns) {
 
         const contextStr = buildFullContext(0);
 
-        toastr.info(`Summarizing ${batch.length} turn${batch.length > 1 ? 's' : ''}…`, 'Summaryception', {
+        routineToast('info', `Summarizing ${batch.length} turn${batch.length > 1 ? 's' : ''}…`, 'Summaryception', {
             timeOut: TUNING.toastMedium,
             progressBar: true,
         });
@@ -1345,7 +1355,7 @@ async function summarizeOneBatch(visibleTurns) {
             log('Could not save chat:', e);
         }
 
-        toastr.success(`Summary saved (Layer 0: ${store.layers[0].length} snippets)`, 'Summaryception', { timeOut: TUNING.toastDefault });
+        routineToast('success', `Summary saved (Layer 0: ${store.layers[0].length} snippets)`, 'Summaryception', { timeOut: TUNING.toastDefault });
         trace('<<< EXITING summarizeOneBatch - SUCCESS');
         return true;
 
@@ -1678,7 +1688,7 @@ async function maybePromoteLayer(layerIndex) {
 
         log(`Seeded Layer ${layerIndex + 1} with oldest snippet from Layer ${layerIndex} (no LLM call)`);
 
-        toastr.info(
+        routineToast('info',
             `Seeded Layer ${layerIndex + 1} from Layer ${layerIndex} (free promotion)`,
             'Summaryception',
             { timeOut: TUNING.toastDefault }
@@ -1697,7 +1707,7 @@ async function maybePromoteLayer(layerIndex) {
     const storyTxt = toMerge.map(sn => sn.text).join(' ');
     const contextStr = buildFullContext(layerIndex + 1);
 
-    toastr.info(
+    routineToast('info',
         `Promoting ${toMerge.length} snippets: Layer ${layerIndex} → Layer ${layerIndex + 1}`,
         'Summaryception',
         { timeOut: TUNING.toastMedium, progressBar: true }
@@ -1956,6 +1966,7 @@ function updateUI() {
 
         $('#sc_enabled').prop('checked', s.enabled);
         $('#sc_pause_summarization').prop('checked', s.pauseSummarization);
+        $('#sc_quiet_notifications').prop('checked', s.quietNotifications);
         $('#sc_disable_ghosting').prop('checked', s.disableGhosting);
         $('#sc_use_speaker_names').prop('checked', s.useSpeakerNames !== false);
         $('#sc_verbatim_turns').val(s.verbatimTurns);
@@ -2268,6 +2279,11 @@ function bindUIEvents() {
         getSettings().enabled = $(this).prop('checked');
         saveSettings();
         updateInjection();
+    });
+
+    $(document).on('change', '#sc_quiet_notifications', function () {
+        getSettings().quietNotifications = $(this).prop('checked');
+        saveSettings();
     });
 
     $(document).on('change', '#sc_pause_summarization', function () {
