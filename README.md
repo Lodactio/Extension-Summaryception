@@ -289,7 +289,7 @@ Summaryception can use different backends for summarization, independent of your
 - **Layer Stats** — Always-visible overview of snippet counts per layer and ghosted message count
 - **Injection Preview** — See exactly what gets sent to the LLM
 - **Snippet Browser** — Browse, edit, regenerate, and delete individual snippets across all layers (🌱 marks a seed snippet)
-- **Export/Import** — Save and restore the current chat's memory as JSON
+- **Export/Import** — Save the current chat's memory as JSON. Importing into the same chat restores it. Importing into a different chat (e.g. continuing a story in a fresh chat) offers to carry the snippets over as earlier history: they keep their layers, and the new chat's own messages stay visible and are summarized normally. Importing again replaces previously imported snippets instead of duplicating them; the Snippet Browser labels them *imported*
 - **Force Summarize** — Summarize every turn past the verbatim limit now, even while paused
 - **Stop** — Abort any running summarization, progress saved
 - **Repair Orphans** — Find assistant messages left hidden without a Summaryception marker (for example after an interrupted run) and, after you confirm, unhide them. Comments and tool-call records are never touched; messages you hid yourself look the same as orphans, so check the list it shows

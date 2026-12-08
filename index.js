@@ -574,6 +574,12 @@ async function ghostMessagesUpTo(endIndex, startIndex = 0) {
  *
  * This function detects that condition and trims our store to match reality.
  */
+/** Highest turn index covered by a Layer 0 snippet, or -1 if none has a turn range. */
+function lastLayer0TurnEnd(store) {
+    const ends = (store.layers[0] || []).map(sn => sn?.turnRange?.[1]).filter(Number.isInteger);
+    return ends.length ? Math.max(...ends) : -1;
+}
+
 async function repairIfBranched() {
     const { chat } = SillyTavern.getContext();
     const store = getChatStore();
@@ -605,14 +611,7 @@ async function repairIfBranched() {
         }
 
         // Recalculate summarizedUpTo based on remaining snippets
-        if (store.layers[0] && store.layers[0].length > 0) {
-            const maxEnd = Math.max(...store.layers[0]
-            .filter(sn => sn.turnRange)
-            .map(sn => sn.turnRange[1]));
-            store.summarizedUpTo = maxEnd;
-        } else {
-            store.summarizedUpTo = -1;
-        }
+        store.summarizedUpTo = lastLayer0TurnEnd(store);
 
         // Trim ghostedIndices to only include valid indices
         if (store.ghostedIndices) {
@@ -629,6 +628,167 @@ async function repairIfBranched() {
             { timeOut: TUNING.toastExtended }
         );
     }
+}
+
+// ─── Memory Export / Import ──────────────────────────────────────────
+
+function hashText(text) {
+    let h = 5381;
+    const str = String(text ?? '');
+    for (let i = 0; i < str.length; i++) h = ((h << 5) + h + str.charCodeAt(i)) | 0;
+    return (h >>> 0).toString(36);
+}
+
+/** Identify the chat message at idx, so an import can tell whether it is the same chat. */
+function getMessageAnchor(chat, idx) {
+    const m = chat?.[idx];
+    if (!m) return null;
+    return { index: idx, send_date: m.send_date ?? null, hash: hashText(m.mes) };
+}
+
+function buildExportMeta(chat, store) {
+    const ctx = SillyTavern.getContext();
+    const anchorIdx = Math.min(Math.max(store.summarizedUpTo, 0), (chat?.length || 1) - 1);
+    return {
+        format: 2,
+        chatId: ctx.getCurrentChatId?.() ?? null,
+        chatLength: chat?.length ?? 0,
+        anchor: getMessageAnchor(chat, anchorIdx),
+    };
+}
+
+/**
+ * 'same'      — the export came from this chat (restore its progress as-is)
+ * 'different' — it came from another chat (its turn indices mean nothing here)
+ * 'unknown'   — older export without metadata that might fit this chat
+ */
+function classifyImport(data, chat) {
+    const meta = data.sc_export;
+    const length = chat?.length ?? 0;
+    if (meta) {
+        const currentId = SillyTavern.getContext().getCurrentChatId?.();
+        if (meta.chatId && currentId && meta.chatId === currentId) return 'same';
+        const a = meta.anchor;
+        if (a && chat?.[a.index]) {
+            const here = getMessageAnchor(chat, a.index);
+            if (here.hash === a.hash && here.send_date === a.send_date) return 'same';
+        }
+        return 'different';
+    }
+    if (Number.isInteger(data.summarizedUpTo) && data.summarizedUpTo >= length) return 'different';
+    return 'unknown';
+}
+
+/** Generic modal with one button per choice. Resolves to the chosen id, or null. */
+function showChoiceDialog(title, bodyHtml, choices) {
+    return new Promise((resolve) => {
+        const overlay = document.createElement('div');
+        overlay.className = 'sc-catchup-overlay';
+        const buttons = choices.map(c => `
+        <button data-choice="${c.id}" class="menu_button">
+        <i class="fa-solid ${c.icon}"></i>
+        <div class="sc-btn-text">
+        <span class="sc-btn-label">${c.label}</span>
+        <span class="sc-btn-desc">${c.desc}</span>
+        </div>
+        </button>`).join('');
+        overlay.innerHTML = `
+        <div class="sc-catchup-modal">
+        <h3>${title}</h3>
+        <div class="sc-catchup-dialog">${bodyHtml}<hr>
+        <div class="sc-catchup-options">${buttons}</div>
+        </div>
+        </div>`;
+        document.body.appendChild(overlay);
+        overlay.querySelectorAll('[data-choice]').forEach(btn => {
+            btn.addEventListener('click', () => {
+                overlay.remove();
+                const id = btn.getAttribute('data-choice');
+                resolve(id === 'cancel' ? null : id);
+            });
+        });
+    });
+}
+
+const countSnippets = (layers) => layers.reduce((sum, l) => sum + (l?.length || 0), 0);
+
+/**
+ * Import exported memory. From the same chat it restores the saved progress.
+ * From another chat the snippets become background memory: they keep their
+ * layers but lose their turn ranges, and this chat's own progress and
+ * snippets stay as they are, so its messages are summarized normally (#22).
+ */
+async function importMemory(data) {
+    const { chat } = SillyTavern.getContext();
+    const store = getChatStore();
+    const kind = classifyImport(data, chat);
+    log('Import classified as', kind, data.sc_export);
+    const total = countSnippets(data.layers);
+
+    let mode = 'restore';
+    if (kind !== 'same') {
+        const intro = kind === 'different'
+            ? `<p>This memory (<strong>${total} snippets</strong>) was exported from a <strong>different chat</strong>. Its turn numbers don't match this chat's messages.</p>`
+            : `<p>This export (<strong>${total} snippets</strong>) has no record of which chat it came from.</p>`;
+        mode = await showChoiceDialog('🧠 Summaryception — Import Memory', intro, [
+            { id: 'background', icon: 'fa-box-archive', label: 'Carry Over as Earlier History',
+                desc: 'Keep the snippets as memory of what came before. This chat\'s messages stay visible and are summarized normally.' },
+            { id: 'restore', icon: 'fa-clock-rotate-left', label: 'Restore as This Chat\'s Memory',
+                desc: 'Only if this export came from this chat: replaces its memory and hides the messages the export covered.' },
+            { id: 'cancel', icon: 'fa-xmark', label: 'Cancel', desc: 'Change nothing.' },
+        ]);
+        if (!mode) return;
+    }
+
+    if (mode === 'background') {
+        const stripped = data.layers.map(layer => (Array.isArray(layer) ? layer : []).map(sn => {
+            const { turnRange, ...rest } = sn || {};
+            return { ...rest, text: String(rest.text ?? ''), imported: true };
+        }));
+        // Replace earlier imports, keep this chat's own snippets after the imported ones.
+        const depth = Math.max(stripped.length, store.layers.length);
+        const merged = [];
+        for (let i = 0; i < depth; i++) {
+            const own = (store.layers[i] || []).filter(sn => !sn?.imported);
+            merged.push([...(stripped[i] || []), ...own]);
+        }
+        store.layers = merged;
+        await saveChatStore();
+        updateInjection();
+        updateUI();
+        toastr.success(
+            `Carried over ${total} snippets as earlier history. This chat's own memory and messages are unchanged.`,
+            'Summaryception',
+            { timeOut: TUNING.toastLong }
+        );
+        return;
+    }
+
+    // Restore: replace this chat's memory with the export, clamped to this chat.
+    await unghostAllMessages();
+    const lastIdx = (chat?.length ?? 0) - 1;
+    store.layers = data.layers;
+    store.summarizedUpTo = Math.min(Number.isInteger(data.summarizedUpTo) ? data.summarizedUpTo : -1, lastIdx);
+    store.ghostedIndices = (data.ghostedIndices || []).filter(i => Number.isInteger(i) && i <= lastIdx);
+
+    if (store.summarizedUpTo >= 0) {
+        await ghostMessagesUpTo(store.summarizedUpTo);
+    }
+
+    await saveChatStore();
+    try {
+        const ctx = SillyTavern.getContext();
+        if (ctx.saveChat) await ctx.saveChat();
+    } catch (e) {
+        log('Could not save chat:', e);
+    }
+    updateInjection();
+    updateUI();
+    toastr.success(
+        `Memory imported. ${countSnippets(store.layers)} snippets loaded, messages hidden up to index ${store.summarizedUpTo}.`,
+        'Summaryception',
+        { timeOut: TUNING.toastLong }
+    );
 }
 
 // ─── Assistant Turn Utilities ────────────────────────────────────────
@@ -1921,6 +2081,8 @@ function updateSnippetBrowser() {
                 const sn = layer[j];
                 const rangeStr = sn.turnRange
                     ? `turns ${sn.turnRange[0]}–${sn.turnRange[1]}`
+                    : sn.imported
+                        ? 'imported'
                     : sn.mergedCount
                         ? `merged ${sn.mergedCount} from L${sn.fromLayer}`
                         : '';
@@ -2397,7 +2559,9 @@ function bindUIEvents() {
 
     $(document).on('click', '#sc_export', function () {
         const store = getChatStore();
-        const blob = new Blob([JSON.stringify(store, null, 2)], { type: 'application/json' });
+        const { chat } = SillyTavern.getContext();
+        const data = { ...store, sc_export: buildExportMeta(chat, store) };
+        const blob = new Blob([JSON.stringify(data, null, 2)], { type: 'application/json' });
         const url = URL.createObjectURL(blob);
         const a = document.createElement('a');
         a.href = url;
@@ -2421,34 +2585,7 @@ function bindUIEvents() {
                     toastr.error('Invalid file format.');
                     return;
                 }
-
-                const { chat } = SillyTavern.getContext();
-                const store = getChatStore();
-
-                await unghostAllMessages();
-
-                store.layers = data.layers;
-                store.summarizedUpTo = data.summarizedUpTo ?? -1;
-                store.ghostedIndices = data.ghostedIndices || [];
-
-                if (store.summarizedUpTo >= 0) {
-                    await ghostMessagesUpTo(store.summarizedUpTo);
-                }
-
-                await saveChatStore();
-                try {
-                    const ctx = SillyTavern.getContext();
-                    if (ctx.saveChat) await ctx.saveChat();
-                } catch (e) {
-                    log('Could not save chat:', e);
-                }
-                updateInjection();
-                updateUI();
-                toastr.success(
-                    `Memory imported. ${store.layers.reduce((sum, l) => sum + (l?.length || 0), 0)} snippets loaded, messages ghosted up to index ${store.summarizedUpTo}.`,
-                               'Summaryception',
-                               { timeOut: TUNING.toastLong }
-                );
+                await importMemory(data);
             } catch (err) {
                 console.error(LOG_PREFIX, err);
                 toastr.error('Import failed — check console.');
