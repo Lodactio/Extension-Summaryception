@@ -156,7 +156,7 @@ This is the core innovation. The summarizer prompt receives:
 |---|---|
 | `{{player_name}}` | Your active persona name |
 | `{{context_str}}` | **Everything already recorded** — for new turns, all existing snippets (deepest layer first); for a promotion, the destination layer and every deeper layer |
-| `{{story_txt}}` | The new passage to summarize |
+| `{{story_txt}}` | The new passage to summarize. Each line starts with the speaker's name (e.g. `Seraphina:`), or `Player:` / `Assistant:` if **Label speakers by name** is off (Prompts section; on for new installs, off for installs updated from before 5.6) |
 
 The instruction: *"Summarize only necessary elements to coherently continue the Prior Context. Exclude anything already covered."*
 
@@ -224,8 +224,9 @@ All settings are in the SillyTavern Extensions panel under **🧠 Summaryception
 | Setting | Default | Description |
 |---|---|---|
 | Pause Summarization | Off | Stops summarizing new turns but keeps injecting existing memory, so the prompt stays cache-friendly. Force Summarize still works while paused |
+| Quiet Notifications | Off | Hides the routine pop-ups from automatic summarization (summarizing, saved, layer promotions, retries). Errors, and pop-ups that answer something you clicked, still show |
 | Disable Message Hiding | Off | Summarize and exclude turns from context without hiding them in the chat (see [Ghost Mode](#-non-destructive-ghost-mode)) |
-| Summarizer Response Length | 0 | Max response tokens for the Default source. 0 = use your preset's value. (OpenAI Compatible has its own Max Tokens field) |
+| Summarizer Response Length | 0 | Max response tokens for the Default and Connection Profile sources. 0 = your preset's value (Default) or 4096 (Connection Profile). OpenAI Compatible has its own Max Tokens field |
 | Debug Mode / Trace Mode | Off | Verbose browser-console logging; Trace needs Debug on |
 
 **Reset to Defaults** restores pacing, injection placement, prompts, strip patterns, response length and debug settings. It keeps your memory and connection settings.
@@ -236,12 +237,18 @@ The **📍 Injection** section controls where the summary block is placed in the
 
 | Setting | Default | Options |
 |---|---|---|
-| Position | In-chat @ depth | In-chat @ depth, After main prompt, Before main prompt |
+| Position | In-chat @ depth | In-chat @ depth, Top of chat history, After main prompt, Before main prompt |
 | Depth | 12 | Messages back from the newest one (in-chat only, 0–100) |
-| Role | User | User, System, Assistant (in-chat only) |
+| Role | User | User, System, Assistant (in-chat and top of chat history) |
 | World Info scan | Off | Let lorebook keywords in the summary trigger entries |
 
-The default balances prompt caching against model attention. When the summary updates, only the ~12 messages after it are re-processed, so large hosted models keep good cache hits and small local models re-process little. It also sits close enough to the end to be used without crowding out the latest turns. Use **Restore Recommended Placement** to return to it.
+**How placement affects attention and prompt caching:**
+
+- **In-chat @ depth 12 (default)** keeps the summary close to the latest turns, where small models reliably use it without it crowding out those turns. The cost is caching: the block moves with every new turn, so the summary and the ~12 messages after it are processed again on most turns. Lower depths re-process fewer messages per turn but sit closer to the model's focus.
+- **Top of chat history** puts the summary before the oldest message still sent, so the prompt stays unchanged between summary updates. This is the best choice for prompt caching (paid APIs, local KV cache). If the context fills up, the oldest messages are dropped first, and this block with them.
+- **Before / After main prompt** keep the summary in the system area, outside the conversation, and are just as cache-friendly. In Text Completion mode they need `{{anchorBefore}}` / `{{anchorAfter}}` in your context template.
+
+In every position, a summary update re-processes the whole chat history, because the oldest turns are hidden at the same moment. Use **Restore Recommended Placement** to return to the default.
 
 ### Prompt Presets
 
@@ -283,11 +290,13 @@ Summaryception can use different backends for summarization, independent of your
 - **Layer Stats** — Always-visible overview of snippet counts per layer and ghosted message count
 - **Injection Preview** — See exactly what gets sent to the LLM
 - **Snippet Browser** — Browse, edit, regenerate, and delete individual snippets across all layers (🌱 marks a seed snippet)
-- **Export/Import** — Save and restore the current chat's memory as JSON
+- **Export/Import** — Save the current chat's memory as JSON. Importing into the same chat restores it. Importing into a different chat (e.g. continuing a story in a fresh chat) offers to carry the snippets over as earlier history: they keep their layers, and the new chat's own messages stay visible and are summarized normally. Importing again replaces previously imported snippets instead of duplicating them; the Snippet Browser labels them *imported*
 - **Force Summarize** — Summarize every turn past the verbatim limit now, even while paused
 - **Stop** — Abort any running summarization, progress saved
 - **Repair Orphans** — Find assistant messages left hidden without a Summaryception marker (for example after an interrupted run) and, after you confirm, unhide them. Comments and tool-call records are never touched; messages you hid yourself look the same as orphans, so check the list it shows
-- **Slash Commands** — `/sc-status` (layer status), `/sc-preview` (the block that would be injected), `/sc-clear` (clear this chat's memory and unghost its messages)
+- **Pin Messages** — The 📌 button on a message (or `/sc-pin [index]`) keeps it visible forever. A pinned message is still summarized with its neighbours, so memory stays complete, but it stays in the prompt word for word and doesn't count toward your verbatim turns. Unpinning (`/sc-unpin [index]`) hides it again if it's already been summarized
+- **Deleting Messages** — Delete messages normally and Summaryception follows: snippets whose turns are all gone are removed, snippets that lost some of their turns are re-summarized in place, and everything after shifts to match. Turns already merged into a deeper layer can't be unpicked from it; edit that snippet in the Snippet Browser if needed. Inserting messages mid-chat (e.g. `/sendas at=`) is handled too
+- **Slash Commands** — `/sc-status` (layer status), `/sc-preview` (the block that would be injected), `/sc-clear` (clear this chat's memory and unghost its messages), `/sc-pin` / `/sc-unpin` (pin or unpin a message; defaults to the last one)
 
 ---
 

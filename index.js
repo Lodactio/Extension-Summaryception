@@ -1,5 +1,5 @@
 /**
- * Summaryception v5.5.4 — Layered Recursive Summarization for SillyTavern
+ * Summaryception v6.0.0 — Layered Recursive Summarization for SillyTavern
  *
  * NON-DESTRUCTIVE: Uses SillyTavern's native /hide and /unhide commands
  * to exclude summarized messages from LLM context while keeping them
@@ -41,6 +41,7 @@ const TUNING = Object.freeze({
     backlogMultiplier:        2,        // overflow > turnsPerSummary × this triggers catchup dialog
 
     // ── Event Debouncing ───────────────────────────────────────────
+    deletionSettleDelay:      2000,     // ms — wait after the last deletion before re-summarizing
     messageReceivedDelay:     500,      // ms — delay after new message before summarisation check
     chatChangedDelay:         100,      // ms — delay after chat switch before UI refresh
     catchupInterBatchDelay:   200,      // ms — breathing room between catchup batches
@@ -52,6 +53,9 @@ const TUNING = Object.freeze({
     // ── Injection Placement ────────────────────────────────────────
     // Position, depth, role and WI scan are user settings (see defaultSettings).
     injectionDepthMax:        100,      // upper bound for the depth input
+    injectionTopDepth:        10_000,   // "Top of chat history": deeper than any chat, so ST places the
+                                        // block before the oldest message sent. ST scans every depth up to
+                                        // its MAX_INJECTION_DEPTH (10,000) on each generation, so this costs nothing extra.
 
     // ── Toast Durations (ms) ───────────────────────────────────────
     // Named by intent so you can tune notification verbosity in one place.
@@ -116,16 +120,19 @@ Write in short phrases, no more than 20; output must be a single line:`,
     savedCustomPrompts: {},        // { name: promptText } — named custom prompt slots
     lastCustomPrompt: '',          // Auto-saved when switching away from custom
     pauseSummarization: false,  // true = stop processing, keep injecting
+    quietNotifications: false,  // true = hide routine progress toasts from automatic summarization; errors still show
     disableGhosting: false,  // true = mark as summarized but don't hide messages
+    useSpeakerNames: true,   // true = label passage lines with character/persona names; false = "Player"/"Assistant"
 
     // ─── Injection Placement ─────────────────────────────────────
-    // Default (in-chat, depth 12, user role) balances prompt caching against model
-    // attention: only the last ~12 messages are re-processed when the summary changes,
-    // and the block sits close enough to the end that small models still use it
-    // without it crowding out the latest turns.
-    injectionPosition: 'in_chat',   // 'in_chat' | 'after_main' | 'before_main'
+    // Default (in-chat, depth 12, user role) keeps the block close enough to the latest
+    // turns that small models use it, without crowding out those turns. The trade-off is
+    // prompt caching: the block moves with every new turn, so it and the ~12 messages
+    // after it are processed again on most turns. 'chat_top' and the main-prompt
+    // positions only change when the summary updates.
+    injectionPosition: 'in_chat',   // 'in_chat' | 'chat_top' | 'after_main' | 'before_main'
     injectionDepth: 12,             // in-chat only: messages back from the newest one
-    injectionRole: 'user',          // in-chat only: 'system' | 'user' | 'assistant'
+    injectionRole: 'user',          // in-chat and chat_top: 'system' | 'user' | 'assistant'
     injectionScan: false,           // let World Info scan the summary text for keywords
 
     stripPatterns: [
@@ -249,6 +256,15 @@ function isRetryableError(error) {
     return false;
 }
 
+/**
+ * Toast for routine progress from automatic summarization. Suppressed when
+ * Quiet Notifications is on; errors and responses to user actions use toastr directly.
+ */
+function routineToast(level, ...args) {
+    if (getSettings().quietNotifications) return null;
+    return toastr[level](...args);
+}
+
 function log(...args) {
     if (getSettings().debugMode) console.log(LOG_PREFIX, ...args);
 }
@@ -302,6 +318,11 @@ function getSettings() {
     const { extensionSettings } = SillyTavern.getContext();
     if (!extensionSettings[MODULE_NAME]) {
         extensionSettings[MODULE_NAME] = structuredClone(defaultSettings);
+    }
+    // Existing installs keep the generic Player/Assistant labels they had before
+    // this setting existed; only fresh installs get speaker names by default.
+    if (!Object.hasOwn(extensionSettings[MODULE_NAME], 'useSpeakerNames')) {
+        extensionSettings[MODULE_NAME].useSpeakerNames = false;
     }
     for (const key of Object.keys(defaultSettings)) {
         if (!Object.hasOwn(extensionSettings[MODULE_NAME], key)) {
@@ -362,6 +383,7 @@ async function repairGhostingForRange(startIdx, endIdx) {
     const store = getChatStore();
     const s = getSettings();
     let repaired = 0;
+    const newlyMarked = [];
 
     // ── Phase 1: Mark metadata ──
     for (let i = startIdx; i <= endIdx; i++) {
@@ -371,6 +393,7 @@ async function repairGhostingForRange(startIdx, endIdx) {
         if (m.is_hidden && !m.extra?.sc_ghosted) continue;  // user-hidden
         if (m.is_system || !m.mes?.trim()) continue;
         if (m.is_user) continue;
+        if (isPinned(m)) continue;
 
         m.extra = m.extra || {};
         m.extra.sc_ghosted = true;
@@ -378,16 +401,14 @@ async function repairGhostingForRange(startIdx, endIdx) {
         if (!store.ghostedIndices.includes(i)) {
             store.ghostedIndices.push(i);
         }
+        newlyMarked.push(i);
         repaired++;
     }
 
-    // ── Phase 2: Single range-based /hide ──
+    // ── Phase 2: /hide only what we marked, in contiguous runs ──
     if (!s.disableGhosting && repaired > 0) {
         try {
-            await SillyTavern.getContext().executeSlashCommandsWithOptions(
-                `/hide ${startIdx}-${endIdx}`,
-                { showOutput: false }
-            );
+            await hideIndices(newlyMarked);
         } catch (e) {
             console.error(LOG_PREFIX, `Failed to ghost range ${startIdx}-${endIdx}:`, e);
         }
@@ -405,6 +426,7 @@ async function ghostMessage(messageIndex) {
     if (!msg) return;
     if (!msg.extra) msg.extra = {};
     if (msg.extra.sc_ghosted) return;
+    if (isPinned(msg)) return;
 
     msg.extra.sc_ghosted = true;
 
@@ -510,6 +532,17 @@ async function unghostAllMessages() {
 
 // ─── REPLACE ghostMessagesUpTo() ─────────────────────────────────────
 
+/** /hide the given message indices, one command per contiguous run. */
+async function hideIndices(indices) {
+    const sorted = [...new Set(indices)].sort((a, b) => a - b);
+    for (const [start, end] of toContiguousRuns(sorted)) {
+        await SillyTavern.getContext().executeSlashCommandsWithOptions(
+            start === end ? `/hide ${start}` : `/hide ${start}-${end}`,
+            { showOutput: false }
+        );
+    }
+}
+
 async function ghostMessagesUpTo(endIndex, startIndex = 0) {
     const { chat } = SillyTavern.getContext();
     const store = getChatStore();
@@ -517,6 +550,7 @@ async function ghostMessagesUpTo(endIndex, startIndex = 0) {
 
     // ── Phase 1: Mark metadata (fast, no DOM/command overhead) ──
     let newlyGhosted = 0;
+    const newlyMarked = [];
     const rangeStart = startIndex;  // Only process from startIndex
     const rangeEnd = endIndex;
 
@@ -533,23 +567,24 @@ async function ghostMessagesUpTo(endIndex, startIndex = 0) {
             continue;
         }
 
+        // Pinned messages are summarized with their neighbours but stay visible.
+        if (isPinned(msg)) continue;
+
         msg.extra.sc_ghosted = true;
 
         if (!store.ghostedIndices.includes(i)) {
             store.ghostedIndices.push(i);
         }
 
+        newlyMarked.push(i);
         newlyGhosted++;
     }
 
-    // ── Phase 2: Single range-based /hide command (the expensive part) ──
+    // ── Phase 2: /hide in contiguous runs (the expensive part) ──
+    // Runs, not the whole range, so pinned messages in between stay visible.
     if (!s.disableGhosting && newlyGhosted > 0) {
         try {
-            // SillyTavern /hide supports inclusive ranges: /hide start-end
-            await SillyTavern.getContext().executeSlashCommandsWithOptions(
-                `/hide ${rangeStart}-${rangeEnd}`,
-                { showOutput: false }
-            );
+            await hideIndices(newlyMarked);
         } catch (e) {
             console.error(LOG_PREFIX, `Failed to hide range ${rangeStart}-${rangeEnd}:`, e);
         }
@@ -569,6 +604,12 @@ async function ghostMessagesUpTo(endIndex, startIndex = 0) {
  *
  * This function detects that condition and trims our store to match reality.
  */
+/** Highest turn index covered by a Layer 0 snippet, or -1 if none has a turn range. */
+function lastLayer0TurnEnd(store) {
+    const ends = (store.layers[0] || []).map(sn => sn?.turnRange?.[1]).filter(Number.isInteger);
+    return ends.length ? Math.max(...ends) : -1;
+}
+
 async function repairIfBranched() {
     const { chat } = SillyTavern.getContext();
     const store = getChatStore();
@@ -600,14 +641,7 @@ async function repairIfBranched() {
         }
 
         // Recalculate summarizedUpTo based on remaining snippets
-        if (store.layers[0] && store.layers[0].length > 0) {
-            const maxEnd = Math.max(...store.layers[0]
-            .filter(sn => sn.turnRange)
-            .map(sn => sn.turnRange[1]));
-            store.summarizedUpTo = maxEnd;
-        } else {
-            store.summarizedUpTo = -1;
-        }
+        store.summarizedUpTo = lastLayer0TurnEnd(store);
 
         // Trim ghostedIndices to only include valid indices
         if (store.ghostedIndices) {
@@ -626,7 +660,184 @@ async function repairIfBranched() {
     }
 }
 
+// ─── Memory Export / Import ──────────────────────────────────────────
+
+function hashText(text) {
+    let h = 5381;
+    const str = String(text ?? '');
+    for (let i = 0; i < str.length; i++) h = ((h << 5) + h + str.charCodeAt(i)) | 0;
+    return (h >>> 0).toString(36);
+}
+
+/** Identify the chat message at idx, so an import can tell whether it is the same chat. */
+function getMessageAnchor(chat, idx) {
+    const m = chat?.[idx];
+    if (!m) return null;
+    return { index: idx, send_date: m.send_date ?? null, hash: hashText(m.mes) };
+}
+
+function buildExportMeta(chat, store) {
+    const ctx = SillyTavern.getContext();
+    const anchorIdx = Math.min(Math.max(store.summarizedUpTo, 0), (chat?.length || 1) - 1);
+    return {
+        format: 2,
+        chatId: ctx.getCurrentChatId?.() ?? null,
+        chatLength: chat?.length ?? 0,
+        anchor: getMessageAnchor(chat, anchorIdx),
+    };
+}
+
+/**
+ * 'same'      — the export came from this chat (restore its progress as-is)
+ * 'different' — it came from another chat (its turn indices mean nothing here)
+ * 'unknown'   — older export without metadata that might fit this chat
+ */
+function classifyImport(data, chat) {
+    const meta = data.sc_export;
+    const length = chat?.length ?? 0;
+    if (meta) {
+        const currentId = SillyTavern.getContext().getCurrentChatId?.();
+        if (meta.chatId && currentId && meta.chatId === currentId) return 'same';
+        const a = meta.anchor;
+        if (a && chat?.[a.index]) {
+            const here = getMessageAnchor(chat, a.index);
+            if (here.hash === a.hash && here.send_date === a.send_date) return 'same';
+        }
+        return 'different';
+    }
+    if (Number.isInteger(data.summarizedUpTo) && data.summarizedUpTo >= length) return 'different';
+    return 'unknown';
+}
+
+/** Generic modal with one button per choice. Resolves to the chosen id, or null. */
+function showChoiceDialog(title, bodyHtml, choices) {
+    return new Promise((resolve) => {
+        const overlay = document.createElement('div');
+        overlay.className = 'sc-catchup-overlay';
+        const buttons = choices.map(c => `
+        <button data-choice="${c.id}" class="menu_button">
+        <i class="fa-solid ${c.icon}"></i>
+        <div class="sc-btn-text">
+        <span class="sc-btn-label">${c.label}</span>
+        <span class="sc-btn-desc">${c.desc}</span>
+        </div>
+        </button>`).join('');
+        overlay.innerHTML = `
+        <div class="sc-catchup-modal">
+        <h3>${title}</h3>
+        <div class="sc-catchup-dialog">${bodyHtml}<hr>
+        <div class="sc-catchup-options">${buttons}</div>
+        </div>
+        </div>`;
+        document.body.appendChild(overlay);
+        overlay.querySelectorAll('[data-choice]').forEach(btn => {
+            btn.addEventListener('click', () => {
+                overlay.remove();
+                const id = btn.getAttribute('data-choice');
+                resolve(id === 'cancel' ? null : id);
+            });
+        });
+    });
+}
+
+const countSnippets = (layers) => layers.reduce((sum, l) => sum + (l?.length || 0), 0);
+
+/**
+ * Import exported memory. From the same chat it restores the saved progress.
+ * From another chat the snippets become background memory: they keep their
+ * layers but lose their turn ranges, and this chat's own progress and
+ * snippets stay as they are, so its messages are summarized normally (#22).
+ */
+async function importMemory(data) {
+    const { chat } = SillyTavern.getContext();
+    const store = getChatStore();
+    const kind = classifyImport(data, chat);
+    log('Import classified as', kind, data.sc_export);
+    const total = countSnippets(data.layers);
+
+    let mode = 'restore';
+    if (kind !== 'same') {
+        const intro = kind === 'different'
+            ? `<p>This memory (<strong>${total} snippets</strong>) was exported from a <strong>different chat</strong>. Its turn numbers don't match this chat's messages.</p>`
+            : `<p>This export (<strong>${total} snippets</strong>) has no record of which chat it came from.</p>`;
+        mode = await showChoiceDialog('🧠 Summaryception — Import Memory', intro, [
+            { id: 'background', icon: 'fa-box-archive', label: 'Carry Over as Earlier History',
+                desc: 'Keep the snippets as memory of what came before. This chat\'s messages stay visible and are summarized normally.' },
+            { id: 'restore', icon: 'fa-clock-rotate-left', label: 'Restore as This Chat\'s Memory',
+                desc: 'Only if this export came from this chat: replaces its memory and hides the messages the export covered.' },
+            { id: 'cancel', icon: 'fa-xmark', label: 'Cancel', desc: 'Change nothing.' },
+        ]);
+        if (!mode) return;
+    }
+
+    if (mode === 'background') {
+        const stripped = data.layers.map(layer => (Array.isArray(layer) ? layer : []).map(sn => {
+            const { turnRange, ...rest } = sn || {};
+            return { ...rest, text: String(rest.text ?? ''), imported: true };
+        }));
+        // Replace earlier imports, keep this chat's own snippets after the imported ones.
+        const depth = Math.max(stripped.length, store.layers.length);
+        const merged = [];
+        for (let i = 0; i < depth; i++) {
+            const own = (store.layers[i] || []).filter(sn => !sn?.imported);
+            merged.push([...(stripped[i] || []), ...own]);
+        }
+        store.layers = merged;
+        await saveChatStore();
+        updateInjection();
+        updateUI();
+        toastr.success(
+            `Carried over ${total} snippets as earlier history. This chat's own memory and messages are unchanged.`,
+            'Summaryception',
+            { timeOut: TUNING.toastLong }
+        );
+        return;
+    }
+
+    // Restore: replace this chat's memory with the export, clamped to this chat.
+    await unghostAllMessages();
+    const lastIdx = (chat?.length ?? 0) - 1;
+    store.layers = data.layers;
+    store.summarizedUpTo = Math.min(Number.isInteger(data.summarizedUpTo) ? data.summarizedUpTo : -1, lastIdx);
+    store.ghostedIndices = (data.ghostedIndices || []).filter(i => Number.isInteger(i) && i <= lastIdx);
+
+    if (store.summarizedUpTo >= 0) {
+        await ghostMessagesUpTo(store.summarizedUpTo);
+    }
+
+    await saveChatStore();
+    try {
+        const ctx = SillyTavern.getContext();
+        if (ctx.saveChat) await ctx.saveChat();
+    } catch (e) {
+        log('Could not save chat:', e);
+    }
+    updateInjection();
+    updateUI();
+    toastr.success(
+        `Memory imported. ${countSnippets(store.layers)} snippets loaded, messages hidden up to index ${store.summarizedUpTo}.`,
+        'Summaryception',
+        { timeOut: TUNING.toastLong }
+    );
+}
+
 // ─── Assistant Turn Utilities ────────────────────────────────────────
+
+function isPinned(m) {
+    return m?.extra?.sc_pinned === true;
+}
+
+/**
+ * A turn that still counts toward the verbatim window: not hidden by us, and
+ * not a pinned message that has already been summarized (pinned messages stay
+ * visible after summarization but shouldn't crowd out recent turns).
+ */
+function isLiveTurn(chat, idx) {
+    const m = chat[idx];
+    if (!m || m.extra?.sc_ghosted) return false;
+    if (isPinned(m) && idx <= getChatStore().summarizedUpTo) return false;
+    return true;
+}
 
 function getAssistantTurns(chat) {
     const turns = [];
@@ -659,6 +870,7 @@ function getVisibleAssistantTurns(chat) {
  */
 function buildPassageFromRange(chat, startIdx, endIdx) {
     const lines = [];
+    const useNames = getSettings().useSpeakerNames !== false;
     for (let i = startIdx; i <= endIdx; i++) {
         const m = chat[i];
         if (!m) continue;
@@ -670,7 +882,14 @@ function buildPassageFromRange(chat, startIdx, endIdx) {
         const isUserHidden = (m.is_system || m.is_hidden) && !m.extra?.sc_ghosted;
         if (isUserHidden) continue;
 
-        const speaker = m.is_user ? 'Player' : 'Assistant';
+        // Label speakers with their real names so the summarizer attributes
+        // dialogue to the right person instead of collapsing everyone into
+        // "assistant". Falls back to the generic labels if a name is missing.
+        // Toggle off for the original generic labels.
+        const speaker = useNames
+            ? (m.is_user ? (m.name || getPlayerName()) : (m.name || 'Assistant'))
+            : (m.is_user ? 'Player' : 'Assistant');
+
         lines.push(`${speaker}: ${m.mes.trim()}`);
     }
     return lines.join('\n');
@@ -771,40 +990,63 @@ function restorePromptToggles(snapshot) {
 
 // ─── Output Cleaning ─────────────────────────────────────────────────
 
+// Reasoning formats: [opening tag, closing tag]. Matched case-insensitively.
+const REASONING_TAGS = Object.freeze([
+    ['<|channel>thought', '<channel|>'],   // Gemma 4
+    ['<think>', '</think>'],               // DeepSeek-R1, Qwen3, many local models
+    ['<thinking>', '</thinking>'],
+    ['<reasoning>', '</reasoning>'],
+    ['<thought>', '</thought>'],
+    ['<reflect>', '</reflect>'],
+    ['<inner_monologue>', '</inner_monologue>'],
+]);
+
+function escapeRegExp(str) {
+    return str.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+}
+
 /**
- * Strip reasoning tags, thinking blocks, and other model artifacts
- * from the summarizer output. Uses configurable patterns plus
- * regex for common reasoning block formats.
+ * Strip reasoning blocks, wrapper tags and other model artifacts from the
+ * summarizer output.
+ *
+ * Order matters: reasoning blocks are removed first, while their tags are still
+ * there to find them. The user's strip patterns run afterwards, so a pattern
+ * such as `<|channel>thought` can no longer remove the tags and leave the
+ * reasoning text behind (issue #32).
  */
 function cleanSummarizerOutput(raw) {
     let text = raw;
 
     const s = getSettings();
 
-    // Remove configurable strip patterns
-    for (const pattern of s.stripPatterns) {
-        while (text.includes(pattern)) {
-            text = text.replace(pattern, '');
+    for (const [open, close] of REASONING_TAGS) {
+        // Complete blocks: <think>…</think>
+        const block = new RegExp(`${escapeRegExp(open)}[\\s\\S]*?${escapeRegExp(close)}`, 'gi');
+        text = text.replace(block, '');
+
+        // Opening tag supplied by the chat template, so only the closing tag
+        // appears: everything before the last closing tag is reasoning.
+        const closeRe = new RegExp(escapeRegExp(close), 'gi');
+        let lastClose = -1;
+        let match;
+        while ((match = closeRe.exec(text)) !== null) {
+            lastClose = match.index + match[0].length;
         }
+        if (lastClose !== -1) text = text.slice(lastClose);
+
+        // Unterminated block (reply cut off mid-reasoning): drop from the opening tag on.
+        const openIdx = text.toLowerCase().indexOf(open.toLowerCase());
+        if (openIdx !== -1) text = text.slice(0, openIdx);
     }
 
-    // Remove common reasoning blocks (content between tag pairs)
-    const blockPatterns = [
-        /<\|channel>thought[\s\S]*?<channel\|>/gi,
-        /<thinking>[\s\S]*?<\/thinking>/gi,
-        /<output>([\s\S]*?)<\/output>/gi,
-        /<reasoning>[\s\S]*?<\/reasoning>/gi,
-        /<thought>[\s\S]*?<\/thought>/gi,
-        /<reflect>[\s\S]*?<\/reflect>/gi,
-        /<inner_monologue>[\s\S]*?<\/inner_monologue>/gi,
-    ];
+    // <output>…</output> wraps the answer: keep the content.
+    text = text.replace(/<output>([\s\S]*?)<\/output>/gi, '$1');
 
-    for (const regex of blockPatterns) {
-        // For <output> tags, keep the content inside
-        if (regex.source.includes('output')) {
-            text = text.replace(regex, '$1');
-        } else {
-            text = text.replace(regex, '');
+    // Then the configurable strip patterns
+    for (const pattern of s.stripPatterns) {
+        if (!pattern) continue;
+        while (text.includes(pattern)) {
+            text = text.replace(pattern, '');
         }
     }
 
@@ -819,6 +1061,286 @@ function cleanSummarizerOutput(raw) {
 let isSummarizing = false;
 let catchupDismissed = false;
 let currentAbortController = null;
+
+// ─── Pinned Messages (#33) ───────────────────────────────────────────
+
+/**
+ * Pin or unpin a message. Pinned messages are never hidden: they are still
+ * summarized with their neighbours (so memory stays complete and unpinning is
+ * safe), but they remain in the prompt verbatim and don't count toward the
+ * verbatim window once summarized.
+ */
+async function setMessagePinned(idx, pinned) {
+    const { chat } = SillyTavern.getContext();
+    const m = chat[idx];
+    if (!m) return;
+    m.extra = m.extra || {};
+    const store = getChatStore();
+
+    if (pinned) {
+        m.extra.sc_pinned = true;
+        if (m.extra.sc_ghosted) {
+            delete m.extra.sc_ghosted;
+            store.ghostedIndices = store.ghostedIndices.filter(i => i !== idx);
+            if (!getSettings().disableGhosting) {
+                await SillyTavern.getContext().executeSlashCommandsWithOptions(`/unhide ${idx}`, { showOutput: false });
+            }
+        }
+    } else {
+        delete m.extra.sc_pinned;
+        // Already covered by a snippet → hide it like its neighbours.
+        if (idx <= store.summarizedUpTo && !m.is_user && !m.is_system) {
+            await ghostMessage(idx);
+        }
+    }
+
+    await saveChatStore();
+    try {
+        const ctx = SillyTavern.getContext();
+        if (ctx.saveChat) await ctx.saveChat();
+    } catch (e) {
+        log('Could not save chat:', e);
+    }
+    refreshPinButtons();
+    updateInjection();
+    updateUI();
+}
+
+function refreshPinButtons() {
+    const { chat } = SillyTavern.getContext();
+    $('#chat .mes').each(function () {
+        const idx = Number($(this).attr('mesid'));
+        const pinned = isPinned(chat?.[idx]);
+        $(this).toggleClass('sc-pinned', pinned);
+        $(this).find('.sc-pin-button')
+            .toggleClass('sc-pin-active', pinned)
+            .attr('title', pinned ? 'Unpin (Summaryception may hide it once summarized)' : 'Pin: Summaryception never hides this message');
+    });
+}
+
+function installPinButton() {
+    const template = $('#message_template .extraMesButtons');
+    if (template.length && !template.find('.sc-pin-button').length) {
+        template.prepend('<div class="mes_button sc-pin-button fa-solid fa-thumbtack" title="Pin: Summaryception never hides this message"></div>');
+    }
+    // Messages already rendered before the template was patched
+    $('#chat .mes .extraMesButtons').each(function () {
+        if (!$(this).find('.sc-pin-button').length) {
+            $(this).prepend('<div class="mes_button sc-pin-button fa-solid fa-thumbtack" title="Pin: Summaryception never hides this message"></div>');
+        }
+    });
+    $(document).off('click.scpin').on('click.scpin', '.sc-pin-button', async function (e) {
+        e.stopPropagation();
+        const idx = Number($(this).closest('.mes').attr('mesid'));
+        const { chat } = SillyTavern.getContext();
+        if (!chat[idx]) return;
+        const pinned = !isPinned(chat[idx]);
+        await setMessagePinned(idx, pinned);
+        toastr.info(pinned ? 'Pinned — this message will stay visible.' : 'Unpinned.', 'Summaryception', { timeOut: TUNING.toastShort });
+    });
+    refreshPinButtons();
+}
+
+// ─── Message Deletion (#30, #18) ─────────────────────────────────────
+// ST deletes messages by splicing the chat array, so every stored index after
+// the deleted ones goes stale. We keep the message objects from the last time
+// the indices were known to be right and map each stored index through them.
+
+let chatSnapshot = null;
+let chatSnapshotId = null;
+
+function snapshotChat() {
+    const ctx = SillyTavern.getContext();
+    chatSnapshot = ctx.chat ? ctx.chat.slice() : null;
+    chatSnapshotId = ctx.getCurrentChatId?.() ?? null;
+}
+
+const messageKey = (m) => `${m?.send_date ?? ''}|${m?.is_user ? 1 : 0}|${m?.name ?? ''}`;
+
+/**
+ * Map each snapshot index to its index in the current chat (-1 = gone).
+ * Uses object identity; if the chat was reloaded (all objects new) falls back
+ * to matching send date, role and name in order. Returns null when the two
+ * can't be matched (a different chat).
+ */
+function mapSnapshotToChat(old, chat) {
+    const byRef = new Map();
+    chat.forEach((m, i) => byRef.set(m, i));
+    const refMap = old.map(m => (byRef.has(m) ? byRef.get(m) : -1));
+    if (old.length === 0 || refMap.some(i => i >= 0)) return refMap;
+
+    // Reloaded: align by key, in order.
+    const keyMap = [];
+    let j = 0, matched = 0;
+    for (const m of old) {
+        const key = messageKey(m);
+        let k = j;
+        while (k < chat.length && messageKey(chat[k]) !== key) k++;
+        if (k < chat.length) { keyMap.push(k); j = k + 1; matched++; } else keyMap.push(-1);
+    }
+    return matched >= old.length / 2 ? keyMap : null;
+}
+
+/**
+ * Bring stored indices in line with the chat after messages were removed or
+ * inserted: shift turn ranges, summarizedUpTo and ghostedIndices; drop Layer 0
+ * snippets whose turns are all gone; flag snippets that lost some turns for
+ * re-summary. Returns { deleted, removed, stale, deep }, or null if nothing moved.
+ */
+async function reconcileChatIndices() {
+    const ctx = SillyTavern.getContext();
+    const { chat } = ctx;
+    const old = chatSnapshot;
+    if (!chat || !old || chatSnapshotId !== (ctx.getCurrentChatId?.() ?? null)) { snapshotChat(); return null; }
+
+    const map = mapSnapshotToChat(old, chat);
+    if (!map) { snapshotChat(); return null; }
+
+    const deletedOld = [];
+    for (let i = 0; i < old.length; i++) if (map[i] < 0) deletedOld.push(i);
+    const moved = deletedOld.length > 0 || map.some((n, i) => n !== i);
+    if (!moved) { snapshotChat(); return null; }
+
+    const deletedSet = new Set(deletedOld);
+    // Messages added after the snapshot keep their offset from the end of the known ones.
+    const lastKnown = old.length - 1;
+    const tailShift = lastKnown >= 0 && map[lastKnown] >= 0 ? lastKnown - map[lastKnown] : deletedOld.length;
+    const mapIdx = (i) => (i < old.length ? map[i] : i - tailShift);
+    /** Highest surviving new index among old indices ≤ i, or -1. */
+    const mapFloor = (i) => {
+        if (i >= old.length) return i - tailShift;
+        for (let k = i; k >= 0; k--) {
+            if (!deletedSet.has(k)) return map[k];
+        }
+        return -1;
+    };
+
+    const store = getChatStore();
+    let removed = 0, stale = 0;
+
+    // Deleted turns that were summarized but aren't in any Layer 0 snippet have
+    // already been merged into deeper layers, which can't be unpicked.
+    const inLayer0 = new Set();
+    for (const sn of store.layers[0] || []) {
+        if (sn?.turnRange) for (let i = sn.turnRange[0]; i <= sn.turnRange[1]; i++) inLayer0.add(i);
+    }
+    const deep = deletedOld.filter(i => i <= store.summarizedUpTo && !inLayer0.has(i) && !old[i]?.is_user).length;
+
+    if (store.layers[0]) {
+        const kept = [];
+        for (const sn of store.layers[0]) {
+            if (!sn?.turnRange) { kept.push(sn); continue; }
+            const [a, b] = sn.turnRange;
+            const survivors = [];
+            let lost = 0;
+            for (let i = a; i <= b; i++) {
+                const j = mapIdx(i);
+                if (j >= 0) survivors.push(j); else lost++;
+            }
+            if (survivors.length === 0) { removed++; continue; }
+            sn.turnRange = [Math.min(...survivors), Math.max(...survivors)];
+            if (lost > 0) { sn.stale = true; stale++; }
+            kept.push(sn);
+        }
+        store.layers[0] = kept;
+    }
+
+    store.summarizedUpTo = store.summarizedUpTo >= 0 ? mapFloor(store.summarizedUpTo) : -1;
+    store.ghostedIndices = store.ghostedIndices.map(mapIdx).filter(i => i >= 0);
+
+    await saveChatStore();
+    snapshotChat();
+    log(`Reconciled ${deletedOld.length} deleted / moved messages: ${removed} snippets removed, ${stale} need re-summary; summarizedUpTo → ${store.summarizedUpTo}`);
+    return { deleted: deletedOld.length, removed, stale, deep };
+}
+
+/** Re-summarize Layer 0 snippets flagged stale, in place. */
+async function resummarizeStaleSnippets() {
+    const s = getSettings();
+    if (!s.enabled || s.pauseSummarization || isSummarizing) return 0;
+    const store = getChatStore();
+    const { chat } = SillyTavern.getContext();
+    let done = 0;
+    for (const sn of [...(store.layers[0] || [])]) {
+        if (!sn?.stale || !sn.turnRange) continue;
+        const ok = await resummarizeSnippet(sn, chat, store);
+        if (!ok) break;
+        done++;
+    }
+    return done;
+}
+
+/** Regenerate one snippet's text from its turn range. Returns true on success. */
+async function resummarizeSnippet(sn, chat, store) {
+    const [rangeStart, rangeEnd] = sn.turnRange;
+    const storyTxt = buildPassageFromRange(chat, rangeStart, rangeEnd);
+    if (!storyTxt.trim()) {
+        store.layers[0] = store.layers[0].filter(x => x !== sn);
+        await saveChatStore();
+        return true;
+    }
+    const contextParts = [];
+    for (let i = store.layers.length - 1; i >= 0; i--) {
+        for (const other of store.layers[i] || []) {
+            if (other !== sn) contextParts.push(other.text);
+        }
+    }
+    const contextStr = contextParts.length > 0 ? contextParts.join(' ') : '(none yet)';
+
+    isSummarizing = true;
+    try {
+        const text = await callSummarizer(storyTxt, contextStr);
+        if (!text) return false;
+        sn.text = text;
+        sn.timestamp = Date.now();
+        sn.regenerated = true;
+        delete sn.stale;
+        await saveChatStore();
+        return true;
+    } finally {
+        isSummarizing = false;
+    }
+}
+
+// Deleting a range happens one message at a time, so indices are fixed on
+// every deletion but the toast and any re-summarizing wait until it settles.
+let deletionTally = null;
+let deletionTimer = null;
+
+async function onChatMutated() {
+    if (!getSettings().enabled) { snapshotChat(); return; }
+    try {
+        const result = await reconcileChatIndices();
+        if (!result) return;
+        deletionTally = deletionTally || { removed: 0, deep: 0 };
+        deletionTally.removed += result.removed;
+        deletionTally.deep += result.deep;
+        updateInjection();
+        updateUI();
+        clearTimeout(deletionTimer);
+        deletionTimer = setTimeout(finishDeletionRepair, TUNING.deletionSettleDelay);
+    } catch (e) {
+        console.error(LOG_PREFIX, 'Deletion reconcile failed:', e);
+    }
+}
+
+async function finishDeletionRepair() {
+    const tally = deletionTally || { removed: 0, deep: 0 };
+    deletionTally = null;
+    const stale = (getChatStore().layers[0] || []).filter(sn => sn?.stale).length;
+    const parts = [];
+    if (tally.removed) parts.push(`removed ${tally.removed} snippet${tally.removed > 1 ? 's' : ''} for the deleted turns`);
+    if (stale) parts.push(`re-summarizing ${stale} that lost some turns`);
+    if (tally.deep) parts.push('some deleted turns were already merged into deeper layers; edit those snippets if needed');
+    if (parts.length) {
+        routineToast('info', `Messages deleted — ${parts.join('; ')}.`, 'Summaryception', { timeOut: TUNING.toastLong });
+    }
+    if (stale) {
+        await resummarizeStaleSnippets();
+        updateInjection();
+        updateUI();
+    }
+}
 
 function abortSummarization() {
     if (currentAbortController) {
@@ -858,6 +1380,7 @@ async function callSummarizer(storyTxt, contextStr) {
     const { signal } = currentAbortController;
 
     let lastError = null;
+    let attemptsMade = 0;
 
     try {
         for (let attempt = 0; attempt <= RETRY_CONFIG.maxRetries; attempt++) {
@@ -869,6 +1392,7 @@ async function callSummarizer(storyTxt, contextStr) {
                 return '';
             }
 
+            attemptsMade = attempt + 1;
             try {
                 if (attempt > 0) {
                     log(`Retry attempt ${attempt}/${RETRY_CONFIG.maxRetries}`);
@@ -947,7 +1471,7 @@ async function callSummarizer(storyTxt, contextStr) {
 
                 console.warn(LOG_PREFIX, `Attempt ${attempt + 1} failed (${status}). Retrying in ${delaySec}s...`, err.message || err);
 
-                toastr.warning(
+                routineToast('warning',
                     `API error (${status}). Retrying in ${delaySec}s... (${attempt + 1}/${RETRY_CONFIG.maxRetries})`,
                     'Summaryception',
                     { timeOut: delay }
@@ -964,9 +1488,13 @@ async function callSummarizer(storyTxt, contextStr) {
         }
 
         const status = lastError?.status || lastError?.response?.status || '';
-        console.error(LOG_PREFIX, 'Summarization failed after all retries:', lastError);
+        const retriesUsed = Math.max(0, attemptsMade - 1);
+        const failedHow = retriesUsed > 0
+            ? `after ${retriesUsed} ${retriesUsed === 1 ? 'retry' : 'retries'}`
+            : `(not retryable${lastError?.message ? `: ${lastError.message}` : ''})`;
+        console.error(LOG_PREFIX, `Summarization failed ${failedHow}:`, lastError);
         toastr.error(
-            `Summarization failed after ${RETRY_CONFIG.maxRetries} retries${status ? ` (${status})` : ''}. Batch skipped — will retry on next trigger.`,
+            `Summarization failed ${failedHow}${status ? ` (${status})` : ''}. Batch skipped — will retry on next trigger.`,
             'Summaryception',
             { timeOut: TUNING.toastError }
         );
@@ -993,7 +1521,7 @@ async function maybeSummarizeTurns() {
     const store = getChatStore();
 
     const allAssistantTurns = getAssistantTurns(chat);
-    const visibleTurns = allAssistantTurns.filter(t => !chat[t.index].extra?.sc_ghosted);
+    const visibleTurns = allAssistantTurns.filter(t => isLiveTurn(chat, t.index));
 
     log(`Visible assistant turns: ${visibleTurns.length}, limit: ${s.verbatimTurns}`);
 
@@ -1037,7 +1565,7 @@ async function maybeSummarizeTurns() {
         return;
     }
 
-    const remaining = getAssistantTurns(chat).filter(t => !chat[t.index].extra?.sc_ghosted);
+    const remaining = getAssistantTurns(chat).filter(t => isLiveTurn(chat, t.index));
     if (remaining.length > s.verbatimTurns && remaining.length - s.verbatimTurns <= backlogThreshold) {
         await maybeSummarizeTurns();
     }
@@ -1108,7 +1636,7 @@ async function summarizeOneBatch(visibleTurns) {
 
         const contextStr = buildFullContext(0);
 
-        toastr.info(`Summarizing ${batch.length} turn${batch.length > 1 ? 's' : ''}…`, 'Summaryception', {
+        routineToast('info', `Summarizing ${batch.length} turn${batch.length > 1 ? 's' : ''}…`, 'Summaryception', {
             timeOut: TUNING.toastMedium,
             progressBar: true,
         });
@@ -1143,7 +1671,7 @@ async function summarizeOneBatch(visibleTurns) {
             log('Could not save chat:', e);
         }
 
-        toastr.success(`Summary saved (Layer 0: ${store.layers[0].length} snippets)`, 'Summaryception', { timeOut: TUNING.toastDefault });
+        routineToast('success', `Summary saved (Layer 0: ${store.layers[0].length} snippets)`, 'Summaryception', { timeOut: TUNING.toastDefault });
         trace('<<< EXITING summarizeOneBatch - SUCCESS');
         return true;
 
@@ -1317,7 +1845,7 @@ async function runCatchup(visibleTurns, overflow) {
 
             const { chat } = SillyTavern.getContext();
             const allAssistantTurns = getAssistantTurns(chat);
-            const currentVisible = allAssistantTurns.filter(t => !chat[t.index].extra?.sc_ghosted);
+            const currentVisible = allAssistantTurns.filter(t => isLiveTurn(chat, t.index));
 
             trace(`  currentVisible turns: ${currentVisible.length}, verbatimTurns limit: ${s.verbatimTurns}`);
 
@@ -1476,7 +2004,7 @@ async function maybePromoteLayer(layerIndex) {
 
         log(`Seeded Layer ${layerIndex + 1} with oldest snippet from Layer ${layerIndex} (no LLM call)`);
 
-        toastr.info(
+        routineToast('info',
             `Seeded Layer ${layerIndex + 1} from Layer ${layerIndex} (free promotion)`,
             'Summaryception',
             { timeOut: TUNING.toastDefault }
@@ -1495,7 +2023,7 @@ async function maybePromoteLayer(layerIndex) {
     const storyTxt = toMerge.map(sn => sn.text).join(' ');
     const contextStr = buildFullContext(layerIndex + 1);
 
-    toastr.info(
+    routineToast('info',
         `Promoting ${toMerge.length} snippets: Layer ${layerIndex} → Layer ${layerIndex + 1}`,
         'Summaryception',
         { timeOut: TUNING.toastMedium, progressBar: true }
@@ -1559,6 +2087,7 @@ function assembleSummaryBlock() {
 const INJECTION_POSITIONS = Object.freeze({
     after_main:  0,   // IN_PROMPT — after the main prompt / story string
     in_chat:     1,   // IN_CHAT — inside the chat history at a depth
+    chat_top:    1,   // IN_CHAT at TUNING.injectionTopDepth — before the oldest message sent
     before_main: 2,   // BEFORE_PROMPT — before the main prompt
 });
 
@@ -1573,9 +2102,11 @@ function getInjectionPlacement() {
     const s = getSettings();
     const position = INJECTION_POSITIONS[s.injectionPosition] ?? INJECTION_POSITIONS[defaultSettings.injectionPosition];
     const rawDepth = parseInt(s.injectionDepth, 10);
-    const depth = Number.isFinite(rawDepth)
-        ? Math.min(Math.max(rawDepth, 0), TUNING.injectionDepthMax)
-        : defaultSettings.injectionDepth;
+    const depth = s.injectionPosition === 'chat_top'
+        ? TUNING.injectionTopDepth
+        : Number.isFinite(rawDepth)
+            ? Math.min(Math.max(rawDepth, 0), TUNING.injectionDepthMax)
+            : defaultSettings.injectionDepth;
     const role = INJECTION_ROLES[s.injectionRole] ?? INJECTION_ROLES[defaultSettings.injectionRole];
     const scan = !!s.injectionScan;
     return { position, depth, role, scan };
@@ -1647,7 +2178,10 @@ function onMessageReceived(messageIndex) {
         if (msg && !msg.is_user && !msg.is_system) {
             log('New assistant message at index', messageIndex);
             setTimeout(async () => {
+                await onChatMutated();   // catch any deletion we missed before summarizing
                 await maybeSummarizeTurns();
+                await resummarizeStaleSnippets();   // any left over from an earlier deletion
+                snapshotChat();
                 updateInjection();
                 updateUI();
             }, TUNING.messageReceivedDelay);
@@ -1661,7 +2195,9 @@ function onChatChanged() {
     log('Chat changed.');
     catchupDismissed = false;
     setTimeout(async () => {
+        await onChatMutated();   // same chat reloaded after an edit → remap; otherwise just snapshots
         await repairIfBranched();
+        refreshPinButtons();
         updateInjection();
         updateUI();
     }, TUNING.chatChangedDelay);
@@ -1730,6 +2266,26 @@ function registerSlashCommands() {
             helpString: 'Clear all Summaryception memory and unghost messages for this chat',
         }));
 
+        const indexArg = ctx.SlashCommandArgument?.fromProps
+            ? [ctx.SlashCommandArgument.fromProps({ description: 'message index (default: last message)', typeList: ['number'], isRequired: false })]
+            : undefined;
+        for (const [name, pinned] of [['sc-pin', true], ['sc-unpin', false]]) {
+            SlashCommandParser.addCommandObject(SlashCommand.fromProps({
+                name,
+                callback: async (_args, value) => {
+                    const { chat } = SillyTavern.getContext();
+                    const idx = String(value ?? '').trim() === '' ? chat.length - 1 : Number(value);
+                    if (!Number.isInteger(idx) || !chat[idx]) return `No message at index ${value}.`;
+                    await setMessagePinned(idx, pinned);
+                    return `Message ${idx} ${pinned ? 'pinned' : 'unpinned'}.`;
+                },
+                unnamedArgumentList: indexArg,
+                helpString: pinned
+                    ? 'Pin a message so Summaryception never hides it (it is still summarized with its neighbours)'
+                    : 'Unpin a message; if it has already been summarized it is hidden again',
+            }));
+        }
+
         SlashCommandParser.addCommandObject(SlashCommand.fromProps({
             name: 'sc-preview',
             callback: () => {
@@ -1751,7 +2307,9 @@ function updateUI() {
 
         $('#sc_enabled').prop('checked', s.enabled);
         $('#sc_pause_summarization').prop('checked', s.pauseSummarization);
+        $('#sc_quiet_notifications').prop('checked', s.quietNotifications);
         $('#sc_disable_ghosting').prop('checked', s.disableGhosting);
+        $('#sc_use_speaker_names').prop('checked', s.useSpeakerNames !== false);
         $('#sc_verbatim_turns').val(s.verbatimTurns);
         $('#sc_verbatim_turns_val').text(s.verbatimTurns);
         $('#sc_turns_per_summary').val(s.turnsPerSummary);
@@ -1875,10 +2433,12 @@ function updateSnippetBrowser() {
                 const sn = layer[j];
                 const rangeStr = sn.turnRange
                     ? `turns ${sn.turnRange[0]}–${sn.turnRange[1]}`
+                    : sn.imported
+                        ? 'imported'
                     : sn.mergedCount
                         ? `merged ${sn.mergedCount} from L${sn.fromLayer}`
                         : '';
-                const seedStr = sn.promoted ? ' 🌱' : '';
+                const seedStr = (sn.promoted ? ' 🌱' : '') + (sn.stale ? ' ⚠️ lost turns, needs regenerating' : '');
                 const canRedo = (i === 0 && sn.turnRange);
                 const redoBtn = canRedo
                     ? `<button class="sc-snippet-redo menu_button fa-solid fa-rotate-right" title="Regenerate this snippet"></button>`
@@ -2011,6 +2571,7 @@ function updateSnippetBrowser() {
             sn.text = newSummary;
             sn.timestamp = Date.now();
             sn.regenerated = true;
+            delete sn.stale;
 
             await saveChatStore();
             updateInjection();
@@ -2030,15 +2591,13 @@ function updateSnippetBrowser() {
         const snippetIdx = parseInt($(this).closest('.sc-snippet').data('idx'));
         const layer = store.layers[layerIdx];
         if (layer) {
-            layer.splice(snippetIdx, 1);
+            const [sn] = layer.splice(snippetIdx, 1);
 
-            if (store.layers[0] && store.layers[0].length > 0) {
-                const maxEnd = Math.max(...store.layers[0]
-                    .filter(sn => sn.turnRange)
-                    .map(sn => sn.turnRange[1]));
-                store.summarizedUpTo = maxEnd;
-            } else {
-                store.summarizedUpTo = -1;
+            // Deleting the newest turn snippet re-opens its turns, so the next
+            // pass summarizes them again. Other deletions don't move progress
+            // (they used to reset it to the start when Layer 0 was empty).
+            if (sn?.turnRange && sn.turnRange[1] >= store.summarizedUpTo) {
+                store.summarizedUpTo = Math.max(lastLayer0TurnEnd(store), sn.turnRange[0] - 1);
             }
 
             await saveChatStore();
@@ -2062,6 +2621,11 @@ function bindUIEvents() {
         updateInjection();
     });
 
+    $(document).on('change', '#sc_quiet_notifications', function () {
+        getSettings().quietNotifications = $(this).prop('checked');
+        saveSettings();
+    });
+
     $(document).on('change', '#sc_pause_summarization', function () {
         const s = getSettings();
         s.pauseSummarization = $(this).prop('checked');
@@ -2080,6 +2644,11 @@ function bindUIEvents() {
                 { timeOut: TUNING.toastMedium }
             );
         }
+    });
+
+    $(document).on('change', '#sc_use_speaker_names', function () {
+        getSettings().useSpeakerNames = $(this).prop('checked');
+        saveSettings();
     });
 
     $(document).on('change', '#sc_disable_ghosting', function () {
@@ -2312,7 +2881,7 @@ function bindUIEvents() {
 
             const { chat } = SillyTavern.getContext();
             const allAssistantTurns = getAssistantTurns(chat);
-            const visibleTurns = allAssistantTurns.filter(t => !chat[t.index].extra?.sc_ghosted);
+            const visibleTurns = allAssistantTurns.filter(t => isLiveTurn(chat, t.index));
 
             if (visibleTurns.length <= s.verbatimTurns) {
                 toastr.info('Nothing to summarize — visible turns are within the verbatim limit.', 'Summaryception');
@@ -2346,7 +2915,9 @@ function bindUIEvents() {
 
     $(document).on('click', '#sc_export', function () {
         const store = getChatStore();
-        const blob = new Blob([JSON.stringify(store, null, 2)], { type: 'application/json' });
+        const { chat } = SillyTavern.getContext();
+        const data = { ...store, sc_export: buildExportMeta(chat, store) };
+        const blob = new Blob([JSON.stringify(data, null, 2)], { type: 'application/json' });
         const url = URL.createObjectURL(blob);
         const a = document.createElement('a');
         a.href = url;
@@ -2370,34 +2941,7 @@ function bindUIEvents() {
                     toastr.error('Invalid file format.');
                     return;
                 }
-
-                const { chat } = SillyTavern.getContext();
-                const store = getChatStore();
-
-                await unghostAllMessages();
-
-                store.layers = data.layers;
-                store.summarizedUpTo = data.summarizedUpTo ?? -1;
-                store.ghostedIndices = data.ghostedIndices || [];
-
-                if (store.summarizedUpTo >= 0) {
-                    await ghostMessagesUpTo(store.summarizedUpTo);
-                }
-
-                await saveChatStore();
-                try {
-                    const ctx = SillyTavern.getContext();
-                    if (ctx.saveChat) await ctx.saveChat();
-                } catch (e) {
-                    log('Could not save chat:', e);
-                }
-                updateInjection();
-                updateUI();
-                toastr.success(
-                    `Memory imported. ${store.layers.reduce((sum, l) => sum + (l?.length || 0), 0)} snippets loaded, messages ghosted up to index ${store.summarizedUpTo}.`,
-                               'Summaryception',
-                               { timeOut: TUNING.toastLong }
-                );
+                await importMemory(data);
             } catch (err) {
                 console.error(LOG_PREFIX, err);
                 toastr.error('Import failed — check console.');
@@ -2766,16 +3310,18 @@ function updateConnectionSubPanels(source) {
         panels[source].style.display = 'block';
     }
 
-    // Response length override only applies to the Default source (see sendSummarizerRequest)
+    // Response length applies to the Default and Connection Profile sources (see sendSummarizerRequest)
     const responseLengthRow = document.getElementById('sc_response_length_row');
     if (responseLengthRow) {
-        responseLengthRow.style.display = source === 'default' ? '' : 'none';
+        responseLengthRow.style.display = (source === 'default' || source === 'profile') ? '' : 'none';
     }
 }
 
 function updateInjectionPlacementUI() {
-    const inChat = $('#sc_injection_position').val() === 'in_chat';
-    $('#sc_injection_in_chat_options').toggle(inChat);
+    const position = $('#sc_injection_position').val();
+    // Role applies to both chat-history positions; depth only to in-chat.
+    $('#sc_injection_in_chat_options').toggle(position === 'in_chat' || position === 'chat_top');
+    $('#sc_injection_depth_row').toggle(position === 'in_chat');
 }
 
 function updateTraceAvailability() {
@@ -2942,13 +3488,20 @@ async function fetchProfilesFallback(selectElement, currentValue) {
 
     eventSource.on(event_types.MESSAGE_RECEIVED, onMessageReceived);
     eventSource.on(event_types.CHAT_CHANGED, onChatChanged);
+    eventSource.on(event_types.MESSAGE_DELETED, onChatMutated);
+    eventSource.on(event_types.MESSAGE_SENT, onChatMutated);   // also catches inserted messages
+    for (const ev of [event_types.CHARACTER_MESSAGE_RENDERED, event_types.USER_MESSAGE_RENDERED]) {
+        if (ev) eventSource.on(ev, () => refreshPinButtons());
+    }
     eventSource.on(event_types.GENERATION_STARTED, onGenerationStarted);
 
     registerSlashCommands();
 
     eventSource.on(event_types.APP_READY, () => {
+        installPinButton();
+        snapshotChat();
         updateInjection();
         updateUI();
-        console.log(LOG_PREFIX, 'v5.5.4 loaded. Connection Settings available');
+        console.log(LOG_PREFIX, 'v6.0.0 loaded. Connection Settings available');
     });
 })();

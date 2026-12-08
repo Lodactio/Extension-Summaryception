@@ -26,6 +26,9 @@ const LLM_DEFAULTS = Object.freeze({
     openaiTemperature:    0.8,    // Slightly creative for narrative flow
     testMaxTokens:        100,    // Small ceiling for the "Test Connection" probe
     testPreviewLength:    100,    // Characters of response shown in test result toast
+    profileMaxTokens:     4096,   // Connection Profile response limit when Summarizer Response Length is 0.
+                                  // Requests are not streamed, and some providers reject non-streamed
+                                  // requests with max_tokens > 4096 (see issue #6).
 });
 
 // ─── Custom Error Class ──────────────────────────────────────────────
@@ -60,6 +63,66 @@ function proxiedUrl(url, useProxy = true) {
     return `/proxy/${url}`;
 }
 
+/** Text SillyTavern sends (HTTP 404) when enableCorsProxy is false. */
+const PROXY_DISABLED_MARKER = 'CORS proxy is disabled';
+
+/**
+ * Error from fetchWithProxyFallback when neither route worked.
+ * `proxyDisabled` means retrying cannot help until the user changes config.yaml
+ * or the endpoint starts allowing browser requests (CORS).
+ */
+class ProxyFallbackError extends Error {
+    constructor(message, { proxyDisabled = false } = {}) {
+        super(message);
+        this.name = 'ProxyFallbackError';
+        this.proxyDisabled = proxyDisabled;
+    }
+}
+
+/**
+ * Fetch through SillyTavern's CORS proxy, falling back to a direct request.
+ *
+ * Falls back when the proxied request throws, and also when SillyTavern answers
+ * that its proxy is disabled: that comes back as a 404 *response*, not an
+ * exception, so a plain try/catch never reached the direct request.
+ * Other responses, errors included, are returned as they are.
+ *
+ * @param {string} targetUrl - The real endpoint URL
+ * @param {RequestInit} init - Request options; proxy headers are added for the proxied attempt only
+ * @returns {Promise<Response>}
+ */
+async function fetchWithProxyFallback(targetUrl, init = {}) {
+    let proxyProblem;
+    let proxyDisabled = false;
+
+    try {
+        const response = await fetch(proxiedUrl(targetUrl), {
+            ...init,
+            headers: { ...getProxyHeaders(), ...(init.headers || {}) },
+        });
+        if (response.status !== 404) return response;
+
+        const text = await response.clone().text().catch(() => '');
+        if (!text.includes(PROXY_DISABLED_MARKER)) return response;
+
+        proxyDisabled = true;
+        proxyProblem = 'the CORS proxy is disabled (enableCorsProxy: false in config.yaml)';
+    } catch (proxyError) {
+        proxyProblem = proxyError.message;
+    }
+
+    console.warn(`${MODULE_NAME} CORS proxy unavailable (${proxyProblem}), trying a direct request.`);
+
+    try {
+        return await fetch(targetUrl, init);
+    } catch (directError) {
+        throw new ProxyFallbackError(
+            `Proxy: ${proxyProblem}. Direct request: ${directError.message}`,
+            { proxyDisabled },
+        );
+    }
+}
+
 /**
  * Get standard request headers including ST's CSRF token if available.
  * Required when routing through ST's /cors/ proxy.
@@ -90,7 +153,7 @@ export async function sendSummarizerRequest(settings, systemPrompt, userPrompt) 
 
     switch (source) {
         case 'profile':
-            return await sendViaProfile(settings.connectionProfileId, systemPrompt, userPrompt);
+            return await sendViaProfile(settings.connectionProfileId, systemPrompt, userPrompt, settings.summarizerResponseLength);
         case 'ollama':
             return await sendViaOllama(settings.ollamaUrl, settings.ollamaModel, systemPrompt, userPrompt);
         case 'openai':
@@ -172,7 +235,7 @@ async function sendViaDefault(systemPrompt, userPrompt, responseLength) {
  * the second argument causes the entire object to be stuffed into the message
  * content field, resulting in "Invalid input" / validation errors from the API.
  */
-async function sendViaProfile(profileId, systemPrompt, userPrompt) {
+async function sendViaProfile(profileId, systemPrompt, userPrompt, responseLength = 0) {
     if (!profileId) {
         throw new ConnectionError(
             'No Connection Profile selected. Please select one in Summaryception settings.',
@@ -201,16 +264,21 @@ async function sendViaProfile(profileId, systemPrompt, userPrompt) {
 
     try {
         // Build messages as proper {role, content} objects.
-        // sendRequest expects: sendRequest(profileId, messages, options?)
-        // where messages is a string OR an array of {role, content} objects.
+        // ST signature: sendRequest(profileId, prompt, maxTokens, custom?, overridePayload?)
+        // The third argument is the response token limit and is sent as max_tokens.
+        // Passing an options object there sent `max_tokens: {...}`, which strict
+        // backends (LM Studio, koboldcpp) reject (issues #31, #49).
+        // `custom` is left at ST's defaults: the profile's preset supplies sampling
+        // settings, and text-completion profiles need their instruct template.
         const messages = [
             { role: 'system', content: systemPrompt },
             { role: 'user', content: userPrompt },
         ];
 
-        const raw = await service.sendRequest(profileId, messages, {
-            ignoreInstruct: true,
-        });
+        const requested = parseInt(responseLength, 10);
+        const maxTokens = Number.isFinite(requested) && requested > 0 ? requested : LLM_DEFAULTS.profileMaxTokens;
+
+        const raw = await service.sendRequest(profileId, messages, maxTokens);
 
         // Debug: log what we actually got back
         console.log('[Summaryception][Connection] Profile sendRequest returned:', typeof raw, raw);
@@ -307,12 +375,9 @@ async function sendViaOllama(url, model, systemPrompt, userPrompt) {
 
     let response;
     try {
-        response = await fetch(proxiedUrl(targetUrl), {
+        response = await fetchWithProxyFallback(targetUrl, {
             method: 'POST',
-            headers: {
-                ...getProxyHeaders(),
-                               'Content-Type': 'application/json',
-            },
+            headers: { 'Content-Type': 'application/json' },
             body: JSON.stringify({
                 model: model,
                 messages: [
@@ -320,35 +385,15 @@ async function sendViaOllama(url, model, systemPrompt, userPrompt) {
                     { role: 'user', content: userPrompt },
                 ],
                 stream: false,
-                options: {
-                    temperature: LLM_DEFAULTS.ollamaTemperature,
-                },
+                options: { temperature: LLM_DEFAULTS.ollamaTemperature },
             }),
         });
-    } catch (proxyError) {
-        console.warn(`${MODULE_NAME} CORS proxy failed, trying direct:`, proxyError.message);
-        try {
-            response = await fetch(targetUrl, {
-                method: 'POST',
-                headers: { 'Content-Type': 'application/json' },
-                body: JSON.stringify({
-                    model: model,
-                    messages: [
-                        { role: 'system', content: systemPrompt },
-                        { role: 'user', content: userPrompt },
-                    ],
-                    stream: false,
-                    options: { temperature: LLM_DEFAULTS.ollamaTemperature },
-                }),
-            });
-        } catch (directError) {
-            throw new ConnectionError(
-                `Failed to connect to Ollama at ${baseUrl}. ` +
-                `CORS proxy error: ${proxyError.message}. Direct error: ${directError.message}. ` +
-                `Make sure enableCorsProxy is set to true in config.yaml, or set OLLAMA_ORIGINS=* on your Ollama instance.`,
-                { retryable: true }
-            );
-        }
+    } catch (error) {
+        throw new ConnectionError(
+            `Failed to connect to Ollama at ${baseUrl}. ` +
+            `Set enableCorsProxy: true in config.yaml, or OLLAMA_ORIGINS=* on your Ollama instance. ${error.message}`,
+            { retryable: !error.proxyDisabled }
+        );
     }
 
     if (!response.ok) {
@@ -386,24 +431,15 @@ export async function fetchOllamaModels(url) {
 
     let response;
     try {
-        response = await fetch(proxiedUrl(targetUrl), {
+        response = await fetchWithProxyFallback(targetUrl, {
             method: 'GET',
-            headers: getProxyHeaders(),
+            headers: { 'Content-Type': 'application/json' },
         });
-    } catch (proxyError) {
-        console.warn(`${MODULE_NAME} CORS proxy failed for model list, trying direct:`, proxyError.message);
-        try {
-            response = await fetch(targetUrl, {
-                method: 'GET',
-                headers: { 'Content-Type': 'application/json' },
-            });
-        } catch (directError) {
-            throw new Error(
-                `Failed to connect to Ollama at ${baseUrl}. ` +
-                `Enable the CORS proxy in config.yaml (enableCorsProxy: true) or set OLLAMA_ORIGINS=* on your Ollama instance. ` +
-                `Proxy error: ${proxyError.message}. Direct error: ${directError.message}`
-            );
-        }
+    } catch (error) {
+        throw new Error(
+            `Failed to connect to Ollama at ${baseUrl}. ` +
+            `Set enableCorsProxy: true in config.yaml, or OLLAMA_ORIGINS=* on your Ollama instance. ${error.message}`
+        );
     }
 
     if (!response.ok) {
@@ -457,9 +493,6 @@ async function sendViaOpenAI(url, apiKey, model, systemPrompt, userPrompt, maxTo
     }
 
 
-    // Decide whether to use CORS proxy
-    const isLocal = /^https?:\/\/(localhost|127\.0\.0\.1|192\.168\.\d+\.\d+|10\.\d+\.\d+\.\d+|172\.(1[6-9]|2\d|3[01])\.\d+\.\d+)(:\d+)?/i.test(endpoint);
-
     const headers = {
         'Content-Type': 'application/json',
     };
@@ -487,44 +520,22 @@ async function sendViaOpenAI(url, apiKey, model, systemPrompt, userPrompt, maxTo
 
     const body = JSON.stringify(requestBody);
 
+    // Always try ST's CORS proxy first, then a direct request. Remote providers
+    // are the ones most likely to fail a browser CORS check, so they must not
+    // skip the proxy (PR #35, accidentally reverted in 96db242).
     let response;
-    if (isLocal) {
-        try {
-            response = await fetch(proxiedUrl(endpoint), {
-                method: 'POST',
-                headers: { ...getProxyHeaders(), ...headers },
-                                   body: body,
-            });
-        } catch (proxyError) {
-            console.warn(`${MODULE_NAME} CORS proxy failed for OpenAI endpoint, trying direct:`, proxyError.message);
-            try {
-                response = await fetch(endpoint, {
-                    method: 'POST',
-                    headers: headers,
-                    body: body,
-                });
-            } catch (directError) {
-                throw new ConnectionError(
-                    `Failed to connect to ${baseUrl}. ` +
-                    `Enable the CORS proxy in config.yaml (enableCorsProxy: true). ` +
-                    `Proxy error: ${proxyError.message}. Direct error: ${directError.message}`,
-                    { retryable: true }
-                );
-            }
-        }
-    } else {
-        try {
-            response = await fetch(endpoint, {
-                method: 'POST',
-                headers: headers,
-                body: body,
-            });
-        } catch (directError) {
-            throw new ConnectionError(
-                `Failed to connect to ${baseUrl}: ${directError.message}`,
-                { retryable: true }
-            );
-        }
+    try {
+        response = await fetchWithProxyFallback(endpoint, {
+            method: 'POST',
+            headers: headers,
+            body: body,
+        });
+    } catch (error) {
+        throw new ConnectionError(
+            `Failed to connect to ${baseUrl}. ` +
+            `Set enableCorsProxy: true in config.yaml, unless the endpoint allows browser requests (CORS). ${error.message}`,
+            { retryable: !error.proxyDisabled }
+        );
     }
 
     if (!response.ok) {
