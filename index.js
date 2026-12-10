@@ -1,5 +1,5 @@
 /**
- * Summaryception v6.5.2 — Layered Recursive Summarization for SillyTavern
+ * Summaryception v6.6.0 — Layered Recursive Summarization for SillyTavern
  *
  * NON-DESTRUCTIVE: Uses SillyTavern's native /hide and /unhide commands
  * to exclude summarized messages from LLM context while keeping them
@@ -134,7 +134,7 @@ const RETRY_CONFIG = Object.freeze({
 const defaultSettings = Object.freeze({
     enabled: true,
     verbatimTurns: 10,
-    triggerMode: TRIGGER.TURNS,    // turns | contextFull | contextFullTokens | tokens (#25)
+    triggerMode: TRIGGER.CONTEXT_FULL,   // see TRIGGER (#25); installs from before 6.6 keep TRIGGER.TURNS
     verbatimTokens: 8000,    // token modes: verbatim history to keep after summarizing
     tokenAllowance: 4000,    // 'tokens' mode: growth allowed past verbatimTokens before summarizing
     turnsPerSummary: 3,
@@ -183,7 +183,7 @@ Write in short phrases, no more than 20; output must be a single line:`,
     // prompt caching: the block moves with every new turn, so it and the ~12 messages
     // after it are processed again on most turns. 'chat_top' and the main-prompt
     // positions only change when the summary updates.
-    injectionPosition: 'in_chat',   // 'in_chat' | 'chat_top' | 'after_main' | 'before_main'
+    injectionPosition: 'chat_top',  // 'in_chat' | 'chat_top' | 'after_main' | 'before_main'; installs from before 6.6 keep 'in_chat'
     injectionDepth: 12,             // in-chat only: messages back from the newest one
     injectionRole: 'user',          // in-chat and chat_top: 'system' | 'user' | 'assistant'
     injectionScan: false,           // let World Info scan the summary text for keywords
@@ -378,6 +378,14 @@ function getSettings() {
     // this setting existed; only fresh installs get speaker names by default.
     if (!Object.hasOwn(extensionSettings[MODULE_NAME], 'useSpeakerNames')) {
         extensionSettings[MODULE_NAME].useSpeakerNames = false;
+    }
+    // Likewise for the 6.6 defaults (Cache Maximizer, Top of chat history):
+    // an install from before these settings existed keeps how it behaved.
+    if (!Object.hasOwn(extensionSettings[MODULE_NAME], 'triggerMode')) {
+        extensionSettings[MODULE_NAME].triggerMode = TRIGGER.TURNS;
+    }
+    if (!Object.hasOwn(extensionSettings[MODULE_NAME], 'injectionPosition')) {
+        extensionSettings[MODULE_NAME].injectionPosition = 'in_chat';
     }
     for (const key of Object.keys(defaultSettings)) {
         if (!Object.hasOwn(extensionSettings[MODULE_NAME], key)) {
@@ -4541,6 +4549,6 @@ async function fetchProfilesFallback(selectElement, currentValue) {
         snapshotChat();
         updateInjection();
         updateUI();
-        console.log(LOG_PREFIX, 'v6.5.2 loaded. Connection Settings available');
+        console.log(LOG_PREFIX, 'v6.6.0 loaded. Connection Settings available');
     });
 })();

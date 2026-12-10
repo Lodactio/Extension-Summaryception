@@ -70,6 +70,8 @@ YOUR CHAT (e.g., 1,000 turns)
 
 A **turn** here means one assistant reply together with the user message before it. The verbatim limit and batch size count assistant replies.
 
+**When** the older turns get compressed is up to you. By default (**Cache Maximizer**), Summaryception lets the chat grow until the next turn would no longer fit in your SillyTavern **Context Size**, then compresses everything except the 10 most recent turns in one go. Your prompt stays the same between those moments, so prompt caching keeps working, and nothing ever falls out of the context. If you'd rather keep the prompt small at all times (for example for a small local model with a large context window), choose **Every N turns** or **Token limits** in Summarization Pacing, or lower Context Size.
+
 ### The "Ception" — Recursive Layer Promotion
 
 When a layer goes over its limit (default: 20 snippets), the oldest snippets are promoted to the next deeper layer:
@@ -198,7 +200,7 @@ Every summary is a **minimal diff**, not a redundant recap.
 
 ## 📦 Backlog Detection
 
-Opening an existing chat, or lowering the verbatim limit? When more than two batches' worth of turns (default: 6 assistant turns) are waiting past the verbatim limit, Summaryception offers you a choice:
+Opening an existing chat, or lowering the verbatim limit? When more than two batches' worth of turns (default: 6 assistant turns) are waiting past the verbatim limit (in the Cache Maximizer and Token limits modes: when the chat was already overflowing, see below), Summaryception offers you a choice:
 
 | Option | What it does |
 |---|---|
@@ -231,10 +233,12 @@ All settings are in the SillyTavern Extensions panel under **🧠 Summaryception
 
 | Mode | Summarizes when… | …down to |
 |---|---|---|
-| **Every N turns** (default) | you're past your verbatim turns, a batch at a time | Verbatim Assistant Turns |
-| **Cache Maximizer (keep turns)** | the next turn wouldn't fit and SillyTavern would start dropping turns from the prompt | Verbatim Assistant Turns, in one go |
+| **Cache Maximizer (keep turns)** (default) | the next turn wouldn't fit and SillyTavern would start dropping turns from the prompt | Verbatim Assistant Turns, in one go |
 | **Cache Maximizer (keep tokens)** | same | Verbatim Tokens, in one go |
 | **Token limits** | unsummarized history grows past Verbatim Tokens + Allowed Growth | Verbatim Tokens, in one go |
+| **Every N turns** | you're past your verbatim turns, a batch at a time | Verbatim Assistant Turns |
+
+Installs from before 6.6 keep Every N turns (and their injection placement) until you change it.
 
 The Cache Maximizer modes measure the real prompt of each reply with SillyTavern's tokenizer and compare it to your **Context Size minus Response Length** (chat and text completion both), so the trigger follows whatever you set in SillyTavern's connection settings: there's nothing to tune. Because the start of the chat history and the memory block only change when a burst runs, prompt caching keeps working for every turn in between (pair it with a cache-friendly [injection placement](#injection-placement) such as Top of chat history), and SillyTavern never has to trim turns one by one (which breaks the cache every turn). A line under the dropdown shows the last prompt's size against the budget, or the unsummarized history in Token limits mode. The first reply after opening a chat is measured before the Cache Maximizer can act. If the prompt is full even with only your verbatim turns left (a huge character card, lots of World Info, a small context), it warns once instead of summarizing.
 
@@ -242,7 +246,7 @@ A chat that was already overflowing when you switch modes gets the usual catch-u
 
 | Setting | Default | Description |
 |---|---|---|
-| Summarize When | Every N turns | See above |
+| Summarize When | Cache Maximizer (keep turns) | See above |
 | Verbatim Tokens to Keep | 8,000 | Token modes: recent history kept word-for-word after summarizing (whole turns, at least one; pinned messages don't count) |
 | Allowed Growth Before Summarizing | 4,000 | Token limits mode: how far unsummarized history may grow past Verbatim Tokens before it's summarized back down |
 | Verbatim Assistant Turns to Keep | 10 | Recent assistant turns kept word-for-word |
@@ -271,15 +275,15 @@ The **📍 Injection** section controls where the summary block is placed in the
 
 | Setting | Default | Options |
 |---|---|---|
-| Position | In-chat @ depth | In-chat @ depth, Top of chat history, After main prompt, Before main prompt |
+| Position | Top of chat history | Top of chat history, In-chat @ depth, After main prompt, Before main prompt |
 | Depth | 12 | Messages back from the newest one (in-chat only, 0–100) |
 | Role | User | User, System, Assistant (in-chat and top of chat history) |
 | World Info scan | Off | Let lorebook keywords in the summary trigger entries |
 
 **How placement affects attention and prompt caching:**
 
-- **In-chat @ depth 12 (default)** keeps the summary close to the latest turns, where small models reliably use it without it crowding out those turns. The cost is caching: the block moves with every new turn, so the summary and the ~12 messages after it are processed again on most turns. Lower depths re-process fewer messages per turn but sit closer to the model's focus.
-- **Top of chat history** puts the summary before the oldest message still sent, so the prompt stays unchanged between summary updates. This is the best choice for prompt caching (paid APIs, local KV cache). If the context fills up, the oldest messages are dropped first, and this block with them. The Cache Maximizer [pacing modes](#summarization-pacing) summarize before that happens.
+- **Top of chat history (default)** puts the summary before the oldest message still sent, so the prompt stays unchanged between summary updates. This is the best choice for prompt caching (paid APIs, local KV cache), and pairs with the default Cache Maximizer pacing. If the context fills up, the oldest messages are dropped first, and this block with them; the Cache Maximizer [pacing modes](#summarization-pacing) summarize before that happens.
+- **In-chat @ depth** (12 by default) keeps the summary close to the latest turns, where small models reliably use it without it crowding out those turns. The cost is caching: the block moves with every new turn, so the summary and the messages after it are processed again on most turns. Lower depths re-process fewer messages per turn but sit closer to the model's focus. Installs from before 6.6 keep this placement.
 - **Before / After main prompt** keep the summary in the system area, outside the conversation, and are just as cache-friendly. In Text Completion mode they need `{{anchorBefore}}` / `{{anchorAfter}}` in your context template.
 
 In every position, a summary update re-processes the whole chat history, because the oldest turns are hidden at the same moment. Use **Restore Recommended Placement** to return to the default.
@@ -356,6 +360,10 @@ git clone https://github.com/Lodactio/Extension-Summaryception
 ```
 Restart SillyTavern and enable the extension.
 
+### That's it
+
+The defaults work out of the box: Summaryception summarizes with your current SillyTavern connection, waits until the context fills, and places the memory where prompt caching keeps working. The only setting it follows is SillyTavern's own **Context Size** (and Response Length) in your connection settings. Everything else is optional tuning.
+
 ---
 
 ## 🧠 Why This Works Better
@@ -369,6 +377,8 @@ Restart SillyTavern and enable the extension.
 | **Lost information** | Lots — hedged by keeping more raw turns | Minimal — the summarizer records every state change, not prose |
 | **Coherence over time** | Degrades as context grows | Stable indefinitely |
 | **Works with budget models** | Poorly — needs powerful summarizer | Excellently — prompt does the heavy lifting |
+
+*Context figures are the size right after summarizing (always, with Every N turns). With the default Cache Maximizer, the prompt grows up to your Context Size between summaries and drops back to about these sizes each time.*
 
 ---
 
