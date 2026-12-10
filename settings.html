@@ -525,6 +525,28 @@
 
                     <hr class="sc-divider" />
 
+                    <h4 class="sc-section-title">Merge Prompts by Layer</h4>
+
+                    <div class="sc-row">
+                        <label for="sc_layer_prompt_layer">
+                            <span>Prompt for merging into a deeper layer</span>
+                            <small class="sc-hint">When snippets are merged into the next layer down, use a different prompt, e.g. to keep deeper layers to major events only. Same variables as the User Prompt; <code>{{story_txt}}</code> is the snippets being merged. Leave empty to use the User Prompt.</small>
+                        </label>
+                        <select id="sc_layer_prompt_layer" class="text_pole"></select>
+                        <textarea id="sc_layer_prompt" class="text_pole sc-textarea" rows="6" placeholder="(empty: use the User Prompt)"></textarea>
+                        <div class="sc-button-row">
+                            <div id="sc_layer_prompt_copy" class="menu_button" title="Start from a copy of the User Prompt">
+                                <i class="fa-solid fa-copy"></i> Copy
+                            </div>
+                            <div id="sc_layer_prompt_clear" class="menu_button" title="Use the User Prompt for this layer">
+                                <i class="fa-solid fa-eraser"></i> Clear
+                            </div>
+                        </div>
+                        <small id="sc_layer_prompt_status" class="sc-hint"></small>
+                    </div>
+
+                    <hr class="sc-divider" />
+
                     <h4 class="sc-section-title">Output Cleanup</h4>
 
                     <div class="sc-row">

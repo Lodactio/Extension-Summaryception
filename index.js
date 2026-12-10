@@ -1,5 +1,5 @@
 /**
- * Summaryception v6.3.0 — Layered Recursive Summarization for SillyTavern
+ * Summaryception v6.4.0 — Layered Recursive Summarization for SillyTavern
  *
  * NON-DESTRUCTIVE: Uses SillyTavern's native /hide and /unhide commands
  * to exclude summarized messages from LLM context while keeping them
@@ -861,6 +861,21 @@ function hashText(text) {
     return (h >>> 0).toString(36);
 }
 
+/**
+ * Fingerprint of the raw chat messages a leaf snippet was made from, so an
+ * edit to one of them (or a swipe, or another extension rewriting it) can be
+ * noticed later. Hidden/shown state is left out: ghosting changes it.
+ */
+function rangeFingerprint(chat, a, b) {
+    const parts = [];
+    for (let i = a; i <= b; i++) {
+        const m = chat?.[i];
+        if (!m) { parts.push('∅'); continue; }
+        parts.push(`${m.is_user ? 1 : 0}|${m.name ?? ''}|${m.mes ?? ''}`);
+    }
+    return hashText(parts.join('\u241E'));
+}
+
 /** Identify the chat message at idx, so an import can tell whether it is the same chat. */
 function getMessageAnchor(chat, idx) {
     const m = chat?.[idx];
@@ -1552,8 +1567,56 @@ async function reconcileChatIndices() {
     return { deleted: deletedOld.length, removed, stale, deep, deeperChanged };
 }
 
-function activeStaleLeaves(store) {
-    return store.layers.flatMap(l => (l || []).filter(sn => isLeaf(sn) && sn.stale));
+/** Active leaves needing re-summary. Hand-edited ones are left for the user to regenerate. */
+function activeStaleLeaves(store, includeEdited = false) {
+    return store.layers.flatMap(l => (l || []).filter(sn => isLeaf(sn) && sn.stale && (includeEdited || !sn.edited)));
+}
+
+/**
+ * Compare every leaf snippet's fingerprint with the chat messages it covers.
+ * A mismatch means a message was edited after it was summarized: the leaf is
+ * marked stale (and anything built from it, via recomputeLineage). Leaves
+ * without a fingerprint (made before 6.4) get one now, without a flag.
+ */
+async function checkLeafFingerprints() {
+    const store = getChatStore();
+    const { chat } = SillyTavern.getContext();
+    if (!chat?.length) return null;
+    let changed = 0, baselined = 0, keptEdited = 0;
+    const changedBefore = new Set([...allSnippets(store)].filter(x => x.active && x.sn.sourcesChanged).map(x => x.sn.id));
+    for (const { sn, active } of allSnippets(store)) {
+        if (!isLeaf(sn) || sn.gone) continue;
+        const [a, b] = sn.turnRange;
+        if (b >= chat.length) continue;   // branch repair deals with these
+        const fp = rangeFingerprint(chat, a, b);
+        if (!sn.sourceHash) { sn.sourceHash = fp; baselined++; continue; }
+        if (fp === sn.sourceHash || sn.stale) continue;
+        sn.stale = true;
+        sn.sourceHash = fp;   // flag once per edit, not on every check
+        if (active) { changed++; if (sn.edited) keptEdited++; }
+    }
+    recomputeLineage(store);
+    const deeperChanged = [...allSnippets(store)].filter(x => x.active && x.sn.sourcesChanged && !changedBefore.has(x.sn.id)).length;
+    if (changed || baselined || deeperChanged) await saveChatStore();
+    if (changed || deeperChanged) log(`Edited messages: ${changed} snippets need re-summary, ${deeperChanged} deeper snippets affected`);
+    return { changed, deeperChanged, keptEdited };
+}
+
+async function onMessageEdited() {
+    if (!getSettings().enabled) return;
+    try {
+        const r = await checkLeafFingerprints();
+        if (!r || (!r.changed && !r.deeperChanged)) return;
+        deletionTally = deletionTally || { removed: 0, deep: 0, deeperChanged: 0, edited: 0, keptEdited: 0 };
+        deletionTally.edited = (deletionTally.edited || 0) + r.changed;
+        deletionTally.keptEdited = (deletionTally.keptEdited || 0) + r.keptEdited;
+        deletionTally.deeperChanged += r.deeperChanged;
+        updateUI();
+        clearTimeout(deletionTimer);
+        deletionTimer = setTimeout(finishDeletionRepair, TUNING.deletionSettleDelay);
+    } catch (e) {
+        console.error(LOG_PREFIX, 'Edit check failed:', e);
+    }
 }
 
 /** Re-summarize active leaf snippets (any layer) flagged stale, in place. */
@@ -1593,12 +1656,13 @@ async function regenerateSnippet(store, sn, layerIdx) {
     if (!storyTxt.trim()) return false;
     isSummarizing = true;
     try {
-        const text = await callSummarizer(storyTxt, regenerationContext(store, layerIdx, sn));
+        const text = await callSummarizer(storyTxt, regenerationContext(store, layerIdx, sn), layerPromptFor(layerIdx));
         if (!text) return false;
         sn.text = text;
         sn.timestamp = Date.now();
         sn.regenerated = true;
         delete sn.sourcesChanged;
+        delete sn.edited;
         // Sources whose messages were all deleted aren't part of it any more.
         sn.sources = sn.sources.filter(id => store.archive[id] && !store.archive[id].gone);
         sn.mergedCount = sn.sources.length;
@@ -1609,6 +1673,20 @@ async function regenerateSnippet(store, sn, layerIdx) {
     } finally {
         isSummarizing = false;
     }
+}
+
+/** Hand-edited snippets that regenerating sn would rebuild (the changed ones underneath). */
+function countEditedToRebuild(store, sn) {
+    let n = 0;
+    for (const id of sn.sources || []) {
+        const c = store.archive[id];
+        if (!c || c.gone) continue;
+        if ((isLeaf(c) && c.stale) || (isMerged(c) && c.sourcesChanged)) {
+            if (c.edited) n++;
+            if (isMerged(c)) n += countEditedToRebuild(store, c);
+        }
+    }
+    return n;
 }
 
 /** Regenerate one snippet's text from its turn range. Returns true on success. */
@@ -1631,7 +1709,9 @@ async function resummarizeSnippet(sn, chat, store) {
         sn.text = text;
         sn.timestamp = Date.now();
         sn.regenerated = true;
+        sn.sourceHash = rangeFingerprint(chat, rangeStart, rangeEnd);
         delete sn.stale;
+        delete sn.edited;
         await saveChatStore();
         return true;
     } finally {
@@ -1666,13 +1746,17 @@ async function finishDeletionRepair() {
     const tally = deletionTally || { removed: 0, deep: 0, deeperChanged: 0 };
     deletionTally = null;
     const stale = activeStaleLeaves(getChatStore()).length;
+    const edits = tally.edited || 0;
+    const kept = tally.keptEdited || 0;
+    const what = edits && !tally.removed ? 'changed' : 'deleted';
     const parts = [];
     if (tally.removed) parts.push(`removed ${tally.removed} snippet${tally.removed > 1 ? 's' : ''} for the deleted turns`);
-    if (stale) parts.push(`re-summarizing ${stale} that lost some turns`);
-    if (tally.deeperChanged) parts.push(`${tally.deeperChanged} deeper snippet${tally.deeperChanged > 1 ? 's were' : ' was'} built from deleted turns; regenerate ${tally.deeperChanged > 1 ? 'them' : 'it'} in the Snippet Browser (marked ⚠️)`);
+    if (stale) parts.push(`re-summarizing ${stale} snippet${stale > 1 ? 's' : ''} whose turns ${edits ? 'changed' : 'were partly deleted'}`);
+    if (kept) parts.push(`${kept} you edited by hand ${kept > 1 ? 'were' : 'was'} left alone (marked ⚠️; regenerate to refresh)`);
+    if (tally.deeperChanged) parts.push(`${tally.deeperChanged} deeper snippet${tally.deeperChanged > 1 ? 's were' : ' was'} built from those turns; regenerate ${tally.deeperChanged > 1 ? 'them' : 'it'} in the Snippet Browser (marked ⚠️)`);
     if (tally.deep) parts.push('some deleted turns were in older merged snippets that can\'t be unpicked; edit those if needed');
     if (parts.length) {
-        routineToast('info', `Messages deleted — ${parts.join('; ')}.`, 'Summaryception', { timeOut: TUNING.toastLong });
+        routineToast('info', `Messages ${what} — ${parts.join('; ')}.`, 'Summaryception', { timeOut: TUNING.toastLong });
     }
     if (stale) {
         await resummarizeStaleSnippets();
@@ -1691,7 +1775,17 @@ function abortSummarization() {
 
 // ─── Core: LLM Summarization with Retry ──────────────────────────────
 
-async function callSummarizer(storyTxt, contextStr) {
+/** The merge prompt set for a layer (≥ 1), or '' to use the User Prompt. */
+function layerPromptFor(layer) {
+    const t = getSettings().layerPrompts?.[layer];
+    return typeof t === 'string' && t.trim() ? t : '';
+}
+
+/**
+ * Summarize a passage. promptOverride replaces the User Prompt (used for the
+ * per-layer merge prompts); it takes the same {{variables}}.
+ */
+async function callSummarizer(storyTxt, contextStr, promptOverride = '') {
     trace('>>> ENTERING callSummarizer');
     trace('  storyTxt length:', storyTxt?.length ?? 'UNDEFINED');
     trace('  contextStr length:', contextStr?.length ?? 'UNDEFINED');
@@ -1702,7 +1796,7 @@ async function callSummarizer(storyTxt, contextStr) {
         enabled: s.enabled,
     });
 
-    const prompt = s.summarizerUserPrompt
+    const prompt = (promptOverride || s.summarizerUserPrompt)
         .replace('{{player_name}}', getPlayerName())
         .replace('{{context_str}}', contextStr || '(none yet)')
         .replace('{{story_txt}}', storyTxt);
@@ -1994,6 +2088,7 @@ async function summarizeOneBatch(visibleTurns) {
             text: summary,
             turnRange: [passageStart, endIdx],
             span: [passageStart, endIdx],
+            sourceHash: rangeFingerprint(chat, passageStart, endIdx),
             timestamp: Date.now(),
         });
 
@@ -2114,6 +2209,7 @@ async function summarizeOneBatchFromTurns(visibleTurns) {
             text: summary,
             turnRange: [passageStart, endIdx],
             span: [passageStart, endIdx],
+            sourceHash: rangeFingerprint(chat, passageStart, endIdx),
             timestamp: Date.now(),
         });
 
@@ -2373,7 +2469,7 @@ async function maybePromoteLayer(layerIndex) {
         { timeOut: TUNING.toastMedium, progressBar: true }
     );
 
-    const metaSummary = await callSummarizer(storyTxt, contextStr);
+    const metaSummary = await callSummarizer(storyTxt, contextStr, layerPromptFor(layerIndex + 1));
     if (!metaSummary) {
         layer.unshift(...toMerge);
         return;
@@ -2589,6 +2685,7 @@ function onChatChanged() {
     setTimeout(async () => {
         await onChatMutated();   // same chat reloaded after an edit → remap; otherwise just snapshots
         await repairIfBranched();
+        await onMessageEdited();   // edits made while away (or before 6.4: baseline only)
         refreshPinButtons();
         updateInjection();
         updateUI();
@@ -2704,6 +2801,7 @@ function updateUI() {
         $('#sc_disable_ghosting').prop('checked', s.disableGhosting);
         $('#sc_use_speaker_names').prop('checked', s.useSpeakerNames !== false);
         $('#sc_apply_regex').prop('checked', s.applyRegexToPassage !== false);
+        refreshLayerPromptUI();
         $('#sc_verbatim_turns').val(s.verbatimTurns);
         $('#sc_verbatim_turns_val').text(s.verbatimTurns);
         $('#sc_turns_per_summary').val(s.turnsPerSummary);
@@ -2814,6 +2912,34 @@ function updateCustomPromptSlots() {
     }
 }
 
+/** Flags shown next to a snippet in the browser and its source tree. */
+function snippetFlags(sn) {
+    return (sn.promoted ? ' 🌱' : '')
+        + (sn.edited ? ' ✎ edited by hand' : '')
+        + (sn.gone ? ' 🗑 its turns were deleted' : '')
+        + (sn.stale ? ' ⚠️ its turns changed, needs regenerating' : '')
+        + (sn.sourcesChanged ? ' ⚠️ built from changed turns, regenerate to refresh' : '');
+}
+
+/** Read-only tree of the archived snippets a merged snippet was made from. */
+function renderSourceTree(store, sn, depth = 0) {
+    if (!isMerged(sn) || depth > 12) return '';
+    const kids = sn.sources.map(id => store.archive[id]).filter(Boolean);
+    if (!kids.length) return '';
+    let html = `<details class="sc-tree"><summary>Made from ${kids.length} snippet${kids.length === 1 ? '' : 's'}</summary>`;
+    for (const c of kids) {
+        const span = spanOf(c);
+        const meta = [`L${c.layer ?? '?'}`];
+        if (span) meta.push(`turns ${span[0]}–${span[1]}`);
+        html += `<div class="sc-tree-node${c.gone ? ' sc-tree-gone' : ''}">
+            <div class="sc-tree-text">${escapeHtml(c.text || '')}</div>
+            <div class="sc-snippet-meta">${meta.join(' · ')}${snippetFlags(c)}</div>
+            ${renderSourceTree(store, c, depth + 1)}
+        </div>`;
+    }
+    return html + '</details>';
+}
+
 function updateSnippetBrowser() {
     const store = getChatStore();
     let html = '';
@@ -2835,9 +2961,7 @@ function updateSnippetBrowser() {
                 if (sn.imported) parts.push('imported');
                 if (sn.legacy) parts.push(`older merge${sn.mergedCount ? ` of ${sn.mergedCount}` : ''}, can't be rebuilt`);
                 const rangeStr = parts.join(' · ');
-                const seedStr = (sn.promoted ? ' 🌱' : '')
-                    + (sn.stale ? ' ⚠️ lost turns, needs regenerating' : '')
-                    + (sn.sourcesChanged ? ' ⚠️ built from changed turns, regenerate to refresh' : '');
+                const seedStr = snippetFlags(sn);
                 const canRedo = isLeaf(sn) || (isMerged(sn) && sn.sources.some(id => store.archive[id] && !store.archive[id].gone));
                 const redoBtn = canRedo
                     ? `<button class="sc-snippet-redo menu_button fa-solid fa-rotate-right" title="${isMerged(sn) ? 'Regenerate from the snippets it was made from' : 'Regenerate from its chat messages'}"></button>`
@@ -2848,6 +2972,7 @@ function updateSnippetBrowser() {
                 <span class="sc-snippet-meta">${rangeStr}${seedStr}</span>
                 ${redoBtn}
                 <button class="sc-snippet-delete menu_button fa-solid fa-xmark" title="Delete this snippet"></button>
+                ${renderSourceTree(store, sn)}
                 </div>`;
             }
             html += '</div>';
@@ -2872,8 +2997,9 @@ function updateSnippetBrowser() {
                 if (e.key === 'Enter' && !e.shiftKey) {
                     e.preventDefault();
                     const newText = $(this).val().trim();
-                    if (newText) {
+                    if (newText && newText !== sn.text) {
                         sn.text = newText;
+                        sn.edited = true;
                         await saveChatStore();
                         updateInjection();
                         toastr.success('Snippet updated', 'Summaryception', { timeOut: TUNING.toastShort });
@@ -2887,6 +3013,7 @@ function updateSnippetBrowser() {
                 const newText = $(this).val().trim();
                 if (newText && newText !== sn.text) {
                     sn.text = newText;
+                    sn.edited = true;
                     await saveChatStore();
                     updateInjection();
                     toastr.success('Snippet updated', 'Summaryception', { timeOut: TUNING.toastShort });
@@ -2921,7 +3048,10 @@ function updateSnippetBrowser() {
         const how = isMerged(sn)
             ? `from the ${sn.sources.length} snippets it was made from${sn.sourcesChanged ? ' (changed ones underneath are rebuilt first)' : ''}`
             : 'from its chat messages';
-        if (!confirm(`Regenerate the summary of ${what} ${how}?`)) return;
+        const editedBelow = isMerged(sn) ? countEditedToRebuild(store, sn) : 0;
+        const warn = (sn.edited ? '\n\nYou edited this snippet by hand; your edit will be replaced.' : '')
+            + (editedBelow ? `\n\n${editedBelow} hand-edited snippet${editedBelow > 1 ? 's' : ''} underneath will be rebuilt too, replacing ${editedBelow > 1 ? 'those edits' : 'that edit'}.` : '');
+        if (!confirm(`Regenerate the summary of ${what} ${how}?${warn}`)) return;
 
         const btn = $(this);
         btn.prop('disabled', true).removeClass('fa-rotate-right').addClass('fa-spinner fa-spin');
@@ -2987,6 +3117,27 @@ function updateSnippetBrowser() {
     });
 }
 
+/** Fill the layer selector (1 … maxLayers-1) and, if asked, the textarea for the chosen layer. */
+function refreshLayerPromptUI(loadText = true) {
+    const s = getSettings();
+    const sel = $('#sc_layer_prompt_layer');
+    if (!sel.length) return;
+    const max = Math.max(2, s.maxLayers || 2);
+    const current = Number(sel.val()) || 1;
+    sel.empty();
+    for (let l = 1; l < max; l++) {
+        const custom = !!layerPromptFor(l);
+        sel.append($('<option></option>').val(l).text(`Layer ${l - 1} → Layer ${l}${custom ? ' (custom)' : ''}`));
+    }
+    sel.val(Math.min(current, max - 1));
+    const layer = Number(sel.val());
+    if (loadText) $('#sc_layer_prompt').val(s.layerPrompts?.[layer] ?? '');
+    const custom = !!layerPromptFor(layer);
+    $('#sc_layer_prompt_status').text(custom
+        ? `Merges into Layer ${layer} use this prompt.`
+        : `Empty: merges into Layer ${layer} use the User Prompt above.`);
+}
+
 function formatDelay(seconds) {
     const s = Number(seconds) || 0;
     if (s <= 0) return 'Off';
@@ -3045,6 +3196,33 @@ function bindUIEvents() {
 
     $(document).on('click', '#sc_refresh_passage_preview', () => updatePassagePreview());
 
+    // Per-layer merge prompts
+    $(document).on('change', '#sc_layer_prompt_layer', () => refreshLayerPromptUI(true));
+    $(document).on('input', '#sc_layer_prompt', function () {
+        const s = getSettings();
+        const layer = Number($('#sc_layer_prompt_layer').val());
+        s.layerPrompts = s.layerPrompts || {};
+        const text = String($(this).val() ?? '');
+        if (text.trim()) s.layerPrompts[layer] = text; else delete s.layerPrompts[layer];
+        saveSettings();
+        refreshLayerPromptUI(false);
+    });
+    $(document).on('click', '#sc_layer_prompt_copy', () => {
+        const s = getSettings();
+        const layer = Number($('#sc_layer_prompt_layer').val());
+        s.layerPrompts = s.layerPrompts || {};
+        s.layerPrompts[layer] = s.summarizerUserPrompt || '';
+        saveSettings();
+        refreshLayerPromptUI(true);
+    });
+    $(document).on('click', '#sc_layer_prompt_clear', () => {
+        const s = getSettings();
+        const layer = Number($('#sc_layer_prompt_layer').val());
+        if (s.layerPrompts) delete s.layerPrompts[layer];
+        saveSettings();
+        refreshLayerPromptUI(true);
+    });
+
     $(document).on('change', '#sc_disable_ghosting', function () {
         getSettings().disableGhosting = $(this).prop('checked');
         saveSettings();
@@ -3091,6 +3269,7 @@ function bindUIEvents() {
             $(sl.display).text(val);
             saveSettings();
             updateInjection();
+            if (sl.key === 'maxLayers') refreshLayerPromptUI(true);
         });
     }
 
@@ -3892,6 +4071,9 @@ async function fetchProfilesFallback(selectElement, currentValue) {
     eventSource.on(event_types.CHAT_CHANGED, onChatChanged);
     eventSource.on(event_types.MESSAGE_DELETED, onChatMutated);
     eventSource.on(event_types.MESSAGE_SENT, onChatMutated);   // also catches inserted messages
+    for (const ev of [event_types.MESSAGE_EDITED, event_types.MESSAGE_UPDATED, event_types.MESSAGE_SWIPED]) {
+        if (ev) eventSource.on(ev, () => setTimeout(onMessageEdited, 0));
+    }
     for (const ev of [event_types.CHARACTER_MESSAGE_RENDERED, event_types.USER_MESSAGE_RENDERED]) {
         if (ev) eventSource.on(ev, () => refreshPinButtons());
     }
@@ -3904,6 +4086,6 @@ async function fetchProfilesFallback(selectElement, currentValue) {
         snapshotChat();
         updateInjection();
         updateUI();
-        console.log(LOG_PREFIX, 'v6.3.0 loaded. Connection Settings available');
+        console.log(LOG_PREFIX, 'v6.4.0 loaded. Connection Settings available');
     });
 })();

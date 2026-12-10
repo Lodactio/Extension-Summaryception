@@ -86,7 +86,8 @@ Since 6.3, every snippet knows which chat turns it covers, and a merged snippet 
 
 - **Regenerate any snippet** — Layer 0 from its messages, deeper ones from their original input
 - **Delete a deeper snippet without losing turns** — its sources go back to the layer below and are merged again later
-- **Keep memory honest when the chat changes** — deleted messages, inserted messages and branches are followed through every layer; deeper snippets built from changed turns are marked ⚠️ until you regenerate them
+- **Keep memory honest when the chat changes** — deleted messages, inserted messages, edited messages and branches are followed through every layer; deeper snippets built from changed turns are marked ⚠️ until you regenerate them
+- **See the whole tree** — in the Snippet Browser, open *Made from N snippets* under any deeper snippet to see what it was built from, all the way down to the turns
 
 Snippets merged before 6.3 didn't record their sources; they keep working but can't be rebuilt individually.
 
@@ -275,6 +276,7 @@ The preset sets the summarizer **user prompt**. Select one from the dropdown in 
 Plus fully customizable:
 - 📝 Summarizer system prompt
 - 📝 Summarizer user prompt (with `{{player_name}}`, `{{context_str}}`, `{{story_txt}}` variables)
+- 📝 Merge prompts by layer — optionally give merges into a particular layer their own prompt (e.g. keep Layer 3 to major events only). Empty layers use the user prompt
 - 📝 Injection wrapper template (in the Injection section; `{{summary}}` becomes a numbered list of snippets, deepest layer first)
 - 📝 Strip patterns (one per line)
 
@@ -302,13 +304,14 @@ Summaryception can use different backends for summarization, independent of your
 - **Layer Stats** — Always-visible overview of snippet counts per layer and ghosted message count
 - **Injection Preview** — See exactly what gets sent to the LLM
 - **Next Turn Summary Input** — The turns the next Layer 0 summary will be fed (`{{story_txt}}`), after regex scripts, with which turns they are, whether they're due yet, and how many messages your regex changed
-- **Snippet Browser** — Browse, edit, regenerate, and delete individual snippets across all layers. Each snippet shows the turns it covers and, for deeper layers, how many snippets it was made from (🌱 marks a seed snippet). Every snippet can be regenerated: Layer 0 from its chat messages, deeper ones from the snippets they were made from. Deleting a deeper snippet offers to put those snippets back in the layer below, so nothing drops out of memory. ⚠️ marks a snippet built from turns that have since been deleted; regenerating it rebuilds what changed underneath first
+- **Snippet Browser** — Browse, edit, regenerate, and delete individual snippets across all layers. Each snippet shows the turns it covers and, for deeper layers, how many snippets it was made from (🌱 marks a seed snippet, ✎ one you edited by hand). Deeper snippets can be expanded into a tree of the snippets they were made from. Every snippet can be regenerated: Layer 0 from its chat messages, deeper ones from the snippets they were made from. Deleting a deeper snippet offers to put those snippets back in the layer below, so nothing drops out of memory. ⚠️ marks a snippet built from turns that have since been deleted or edited; regenerating it rebuilds what changed underneath first
 - **Export/Import** — Save the current chat's memory as JSON. Importing into the same chat restores it. Importing into a different chat (e.g. continuing a story in a fresh chat) offers to carry the snippets over as earlier history: they keep their layers, and the new chat's own messages stay visible and are summarized normally. Importing again replaces previously imported snippets instead of duplicating them; the Snippet Browser labels them *imported*. Exports include each snippet's sources, so imported deeper snippets can still be regenerated
 - **Force Summarize** — Summarize every turn past the verbatim limit now, even while paused
 - **Stop** — Abort any running summarization, progress saved
 - **Repair Orphans** — Find assistant messages left hidden without a Summaryception marker (for example after an interrupted run) and, after you confirm, unhide them. Comments and tool-call records are never touched; messages you hid yourself look the same as orphans, so check the list it shows
 - **Pin Messages** — The 📌 button on a message (or `/sc-pin [index]`) keeps it visible forever. A pinned message is still summarized with its neighbours, so memory stays complete, but it stays in the prompt word for word and doesn't count toward your verbatim turns. Unpinning (`/sc-unpin [index]`) hides it again if it's already been summarized
 - **Deleting Messages** — Delete messages normally and Summaryception follows: snippets whose turns are all gone are removed, snippets that lost some of their turns are re-summarized in place, and everything after shifts to match. Deeper snippets built from deleted turns are marked ⚠️ for regenerating. Branching trims memory the same way: deeper snippets that reach past the branch point are taken apart into what they were made from. Snippets merged before 6.3 didn't record their sources, so they show as *older merge, can't be rebuilt*. Inserting messages mid-chat (e.g. `/sendas at=`) is handled too
+- **Editing Messages** — Edit (or swipe) a message that's already been summarized and the snippet covering it is re-summarized; deeper snippets built from it are marked ⚠️. Edits made while Summaryception wasn't watching are caught next time the chat opens. Snippets you've edited by hand are never overwritten automatically: they're marked ⚠️ and left for you to regenerate
 - **Slash Commands** — `/sc-status` (layer status), `/sc-preview` (the block that would be injected), `/sc-clear` (clear this chat's memory and unghost its messages), `/sc-pin` / `/sc-unpin` (pin or unpin a message; defaults to the last one)
 
 ---
