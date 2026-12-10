@@ -1821,6 +1821,9 @@ async function requestWithTimeout(s, systemPrompt, prompt, userSignal) {
     const limitMs = Math.max(0, seconds) * 1000;
     const streamed = source === 'openai';
     const cancellable = source !== 'default';
+    // Ollama isn't streamed, so through SillyTavern's proxy a cancel can't reach it
+    // until it has finished; like Default, a retry would queue behind it.
+    const retryable = cancellable && source !== 'ollama';
     const attempt = new AbortController();
     let timer = null;
     let onUserAbort = null;
@@ -1830,8 +1833,8 @@ async function requestWithTimeout(s, systemPrompt, prompt, userSignal) {
         const fire = () => {
             const how = streamed ? `sent nothing for ${formatDelay(seconds)}` : `didn't finish within ${formatDelay(seconds)}`;
             reject(new SummarizerTimeout(
-                `The summarizer ${how}${cancellable ? '' : ' (the request may still be running in SillyTavern, so it isn\'t retried)'}. If your model is slow, raise Request Timeout in Summarizer Connection.`,
-                cancellable,
+                `The summarizer ${how}${retryable ? '' : ' (the request may still be running on the server, so it isn\'t retried)'}. If your model is slow, raise Request Timeout in Summarizer Connection.`,
+                retryable,
             ));
             attempt.abort();
         };
@@ -2675,7 +2678,7 @@ async function runCatchup(visibleTurns, overflow, keep = getSettings().verbatimT
                 failed++;
                 consecutiveFailures++;
 
-                // A timed-out Default request is still running; another batch would queue behind it.
+                // A timed-out Default/Ollama request may still be running; another batch would queue behind it.
                 if (lastSummarizerFailure?.name === 'SummarizerTimeout' && !lastSummarizerFailure.retryable) {
                     trace('  Uncancellable timeout, stopping catch-up');
                     break;
