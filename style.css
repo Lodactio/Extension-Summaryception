@@ -154,6 +154,36 @@
     line-height: 1.35;
 }
 
+.sc-snippet { flex-wrap: wrap; }
+
+/* Source tree: what a merged snippet was made from (read-only) */
+.sc-tree {
+    flex-basis: 100%;
+    margin: 2px 0 0 4px;
+    font-size: 0.95em;
+}
+
+.sc-tree > summary {
+    cursor: pointer;
+    opacity: 0.55;
+    font-size: 0.9em;
+}
+
+.sc-tree-node {
+    border-left: 2px solid rgba(255, 255, 255, 0.12);
+    margin: 3px 0 3px 4px;
+    padding: 2px 0 2px 8px;
+}
+
+.sc-tree-node .sc-snippet-meta {
+    white-space: normal;
+}
+
+.sc-tree-gone .sc-tree-text {
+    text-decoration: line-through;
+    opacity: 0.5;
+}
+
 .sc-snippet:hover {
     background: rgba(255, 255, 255, 0.08);
 }
