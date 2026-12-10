@@ -155,17 +155,25 @@ function getProxyHeaders() {
  * @param {AbortSignal} [opts.signal] - cancels the request where the source allows it (not Default)
  * @param {() => void} [opts.onActivity] - called whenever streamed data arrives (OpenAI Compatible)
  */
+/** Summarizer connection sources (settings.connectionSource). */
+export const SOURCE = Object.freeze({
+    DEFAULT: 'default',   // SillyTavern's active connection (generateRaw)
+    PROFILE: 'profile',   // a saved Connection Profile
+    OLLAMA:  'ollama',
+    OPENAI:  'openai',    // any OpenAI-compatible endpoint
+});
+
 export async function sendSummarizerRequest(settings, systemPrompt, userPrompt, { signal, onActivity } = {}) {
-    const source = settings.connectionSource || 'default';
+    const source = settings.connectionSource || SOURCE.DEFAULT;
 
     switch (source) {
-        case 'profile':
+        case SOURCE.PROFILE:
             return await sendViaProfile(settings.connectionProfileId, systemPrompt, userPrompt, settings.summarizerResponseLength, signal);
-        case 'ollama':
+        case SOURCE.OLLAMA:
             return await sendViaOllama(settings.ollamaUrl, settings.ollamaModel, systemPrompt, userPrompt, signal);
-        case 'openai':
+        case SOURCE.OPENAI:
             return await sendViaOpenAI(settings.openaiUrl, settings.openaiKey, settings.openaiModel, systemPrompt, userPrompt, settings.openaiMaxTokens, signal, onActivity);
-        case 'default':
+        case SOURCE.DEFAULT:
         default:
             return await sendViaDefault(systemPrompt, userPrompt, settings.summarizerResponseLength);
     }
@@ -594,7 +602,7 @@ async function sendViaOpenAI(url, apiKey, model, systemPrompt, userPrompt, maxTo
                 const trimmed = line.trim();
                 if (!trimmed || !trimmed.startsWith('data:')) continue;
 
-                const data = trimmed.slice(5).trim();
+                const data = trimmed.slice('data:'.length).trim();
                 if (data === '[DONE]') continue;
 
                 try {
@@ -687,13 +695,13 @@ export function populateProfileDropdown(selectElement, currentValue) {
  */
 export function getConnectionDisplayName(settings) {
     switch (settings.connectionSource) {
-        case 'default':
+        case SOURCE.DEFAULT:
             return 'Default (Main API)';
-        case 'profile':
+        case SOURCE.PROFILE:
             return `Profile: ${settings.connectionProfileId || '(none)'}`;
-        case 'ollama':
+        case SOURCE.OLLAMA:
             return `Ollama: ${settings.ollamaModel || '(no model)'}`;
-        case 'openai':
+        case SOURCE.OPENAI:
             return `OpenAI: ${settings.openaiModel || '(no model)'}`;
         default:
             return 'Default (Main API)';
