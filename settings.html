@@ -286,6 +286,17 @@
                         </div>
                     </div>
 
+                    <div class="sc-row">
+                        <label for="sc_summarize_delay">
+                            <span>Delay After Reply</span>
+                            <small class="sc-hint">Wait this long after a reply before summarizing, e.g. so it runs while you write your next message. Summarizing always waits until SillyTavern has finished generating (continues, group replies and tool calls included); a new reply restarts the wait.</small>
+                        </label>
+                        <div class="sc-slider-row">
+                            <input type="range" id="sc_summarize_delay" min="0" max="300" step="5" />
+                            <span id="sc_summarize_delay_val" class="sc-val">Off</span>
+                        </div>
+                    </div>
+
                     <hr class="sc-divider" />
 
                     <h4 class="sc-section-title">Layers (the "ception")</h4>
