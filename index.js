@@ -1,5 +1,5 @@
 /**
- * Summaryception v6.0.0 — Layered Recursive Summarization for SillyTavern
+ * Summaryception v6.1.0 — Layered Recursive Summarization for SillyTavern
  *
  * NON-DESTRUCTIVE: Uses SillyTavern's native /hide and /unhide commands
  * to exclude summarized messages from LLM context while keeping them
@@ -18,6 +18,19 @@ import {
 } from './connectionutil.js';
 
 const MODULE_NAME = 'summaryception';
+
+// SillyTavern's Regex extension engine. Not exposed through getContext(), so
+// it is imported as a module (same instance ST uses). Missing → passages are sent raw.
+let regexEngine = null;
+(async () => {
+    for (const path of [new URL('../../regex/engine.js', import.meta.url).href, '/scripts/extensions/regex/engine.js']) {
+        try {
+            const mod = await import(path);
+            if (typeof mod.getRegexedString === 'function') { regexEngine = mod; return; }
+        } catch { /* try next */ }
+    }
+    console.warn('[Summaryception] Regex engine not found; regex scripts will not be applied to summarizer input.');
+})();
 const LOG_PREFIX = '[Summaryception]';
 // const TRACE_MODE = true;  // ultra-verbose logging
 
@@ -123,6 +136,7 @@ Write in short phrases, no more than 20; output must be a single line:`,
     quietNotifications: false,  // true = hide routine progress toasts from automatic summarization; errors still show
     disableGhosting: false,  // true = mark as summarized but don't hide messages
     useSpeakerNames: true,   // true = label passage lines with character/persona names; false = "Player"/"Assistant"
+    applyRegexToPassage: true, // run Regex extension scripts marked "Alter Outgoing Prompt" on summarizer input
 
     // ─── Injection Placement ─────────────────────────────────────
     // Default (in-chat, depth 12, user role) keeps the block close enough to the latest
@@ -868,9 +882,11 @@ function getVisibleAssistantTurns(chat) {
  * Skips messages that are hidden (by user or system) UNLESS they were
  * hidden by Summaryception (sc_ghosted). Also skips empty messages.
  */
-function buildPassageFromRange(chat, startIdx, endIdx) {
+function buildPassageFromRange(chat, startIdx, endIdx, stats = null) {
     const lines = [];
-    const useNames = getSettings().useSpeakerNames !== false;
+    const s = getSettings();
+    const useNames = s.useSpeakerNames !== false;
+    const useRegex = s.applyRegexToPassage !== false && !!regexEngine;
     for (let i = startIdx; i <= endIdx; i++) {
         const m = chat[i];
         if (!m) continue;
@@ -890,9 +906,72 @@ function buildPassageFromRange(chat, startIdx, endIdx) {
             ? (m.is_user ? (m.name || getPlayerName()) : (m.name || 'Assistant'))
             : (m.is_user ? 'Player' : 'Assistant');
 
-        lines.push(`${speaker}: ${m.mes.trim()}`);
+        let text = m.mes;
+        if (useRegex) {
+            // Same call SillyTavern makes when it builds the main prompt (#27):
+            // only "Alter Outgoing Prompt" scripts run, with min/max depth honoured.
+            try {
+                text = regexEngine.getRegexedString(text, m.is_user ? regexEngine.regex_placement.USER_INPUT : regexEngine.regex_placement.AI_OUTPUT, {
+                    isPrompt: true,
+                    depth: chat.length - 1 - i,
+                });
+            } catch (e) {
+                log('Regex failed on message', i, e);
+            }
+        }
+        if (stats) {
+            stats.messages++;
+            if (text !== m.mes) stats.changed++;
+        }
+        if (!text || !text.trim()) continue;
+
+        lines.push(`${speaker}: ${text.trim()}`);
     }
     return lines.join('\n');
+}
+
+/**
+ * What the next Layer 0 summary will be fed, worked out the same way
+ * summarizeOneBatch picks its batch. `due` is false while the turns are
+ * still inside the verbatim window.
+ */
+function planNextBatch() {
+    const s = getSettings();
+    const { chat } = SillyTavern.getContext();
+    const store = getChatStore();
+    if (!chat?.length) return null;
+    const visible = getAssistantTurns(chat).filter(t => isLiveTurn(chat, t.index));
+    const eligible = visible.filter(t => t.index > store.summarizedUpTo);
+    if (eligible.length === 0) return null;
+    const batch = eligible.slice(0, Math.min(s.turnsPerSummary, eligible.length));
+    const startIdx = store.summarizedUpTo < 0 ? 0 : store.summarizedUpTo + 1;
+    const endIdx = batch[batch.length - 1].index;
+    const stats = { messages: 0, changed: 0 };
+    const text = buildPassageFromRange(chat, startIdx, endIdx, stats);
+    return {
+        startIdx, endIdx, turns: batch.length, text, stats,
+        due: visible.length > s.verbatimTurns,
+        turnsUntilDue: Math.max(0, s.verbatimTurns + 1 - visible.length),
+    };
+}
+
+function updatePassagePreview() {
+    const s = getSettings();
+    const plan = planNextBatch();
+    let info;
+    if (!plan) {
+        info = 'Nothing waiting to be summarized.';
+    } else {
+        const when = plan.due ? 'due now' : `due after ${plan.turnsUntilDue} more repl${plan.turnsUntilDue === 1 ? 'y' : 'ies'}`;
+        const regex = s.applyRegexToPassage === false
+            ? 'regex scripts off'
+            : !regexEngine
+                ? 'regex engine not found'
+                : `regex changed ${plan.stats.changed} of ${plan.stats.messages} messages`;
+        info = `Turns ${plan.startIdx}–${plan.endIdx} (${plan.turns} repl${plan.turns === 1 ? 'y' : 'ies'}, ${when}) · ${regex}`;
+    }
+    $('#sc_passage_preview_info').text(info);
+    $('#sc_passage_preview').val(plan?.text || '');
 }
 
 /**
@@ -2310,6 +2389,7 @@ function updateUI() {
         $('#sc_quiet_notifications').prop('checked', s.quietNotifications);
         $('#sc_disable_ghosting').prop('checked', s.disableGhosting);
         $('#sc_use_speaker_names').prop('checked', s.useSpeakerNames !== false);
+        $('#sc_apply_regex').prop('checked', s.applyRegexToPassage !== false);
         $('#sc_verbatim_turns').val(s.verbatimTurns);
         $('#sc_verbatim_turns_val').text(s.verbatimTurns);
         $('#sc_turns_per_summary').val(s.turnsPerSummary);
@@ -2383,6 +2463,7 @@ function updateUI() {
 
         const preview = assembleSummaryBlock();
         $('#sc_preview').val(preview || '(empty — no summaries yet)');
+        updatePassagePreview();
 
         updateSnippetBrowser();
         updateCustomPromptSlots();
@@ -2649,7 +2730,16 @@ function bindUIEvents() {
     $(document).on('change', '#sc_use_speaker_names', function () {
         getSettings().useSpeakerNames = $(this).prop('checked');
         saveSettings();
+        updatePassagePreview();
     });
+
+    $(document).on('change', '#sc_apply_regex', function () {
+        getSettings().applyRegexToPassage = $(this).prop('checked');
+        saveSettings();
+        updatePassagePreview();
+    });
+
+    $(document).on('click', '#sc_refresh_passage_preview', () => updatePassagePreview());
 
     $(document).on('change', '#sc_disable_ghosting', function () {
         getSettings().disableGhosting = $(this).prop('checked');
@@ -3502,6 +3592,6 @@ async function fetchProfilesFallback(selectElement, currentValue) {
         snapshotChat();
         updateInjection();
         updateUI();
-        console.log(LOG_PREFIX, 'v6.0.0 loaded. Connection Settings available');
+        console.log(LOG_PREFIX, 'v6.1.0 loaded. Connection Settings available');
     });
 })();

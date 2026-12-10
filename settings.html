@@ -72,6 +72,18 @@
 
                     <hr class="sc-divider" />
 
+                    <h4 class="sc-section-title">Next Turn Summary Input</h4>
+                    <small class="sc-hint sc-hint-block">The turns the next Layer 0 summary will be fed (<code>{{story_txt}}</code>), after your regex scripts. Use it to check that your regex is working.</small>
+                    <small id="sc_passage_preview_info" class="sc-hint sc-hint-block"></small>
+                    <textarea id="sc_passage_preview" class="text_pole sc-textarea sc-preview" rows="6" readonly placeholder="(nothing waiting to be summarized)"></textarea>
+                    <div class="sc-button-row">
+                        <button id="sc_refresh_passage_preview" class="menu_button">
+                            <i class="fa-solid fa-rotate"></i> Refresh
+                        </button>
+                    </div>
+
+                    <hr class="sc-divider" />
+
                     <h4 class="sc-section-title">Memory File</h4>
                     <div class="sc-button-row">
                         <button id="sc_import" class="menu_button">
@@ -490,6 +502,14 @@
                             <span>Label speakers by name</span>
                         </label>
                         <small class="sc-hint">Lines in <code>{{story_txt}}</code> start with the character or persona name (e.g. <code>Seraphina:</code>). Turn off for generic <code>Player:</code> / <code>Assistant:</code> labels. On by default for new installs; off for installs updated from before 5.6, to keep their previous behaviour.</small>
+                    </div>
+
+                    <div class="sc-row">
+                        <label class="checkbox_label" for="sc_apply_regex">
+                            <input type="checkbox" id="sc_apply_regex" />
+                            <span>Apply regex scripts to summarizer input</span>
+                        </label>
+                        <small class="sc-hint">Runs your Regex extension scripts marked <b>Alter Outgoing Prompt</b> on the turns sent to the summarizer, the same way SillyTavern does for the main prompt (min/max depth included). Check the result in Memory → Next Turn Summary Input.</small>
                     </div>
 
                     <hr class="sc-divider" />
