@@ -1,9 +1,12 @@
 /**
- * Summaryception v6.5.1 — Layered Recursive Summarization for SillyTavern
+ * Summaryception v6.5.2 — Layered Recursive Summarization for SillyTavern
  *
  * NON-DESTRUCTIVE: Uses SillyTavern's native /hide and /unhide commands
  * to exclude summarized messages from LLM context while keeping them
  * fully visible and readable in the chat UI.
+ *
+ * Tunable values are in TUNING; per-chat memory lives in chat metadata
+ * (see getChatStore and the Snippet Lineage section).
  *
  * AGPL-3.0
  */
@@ -15,6 +18,7 @@ import {
     testOpenAIConnection,
     populateProfileDropdown,
     getConnectionDisplayName,
+    SOURCE,
 } from './connectionutil.js';
 
 const MODULE_NAME = 'summaryception';
@@ -32,6 +36,22 @@ let regexEngine = null;
     console.warn('[Summaryception] Regex engine not found; regex scripts will not be applied to summarizer input.');
 })();
 const LOG_PREFIX = '[Summaryception]';
+const TOAST_TITLE = 'Summaryception';
+const EXPORT_FORMAT = 2;              // sc_export.format in memory files; bump if the layout changes
+const EMPTY_CONTEXT = '(none yet)';   // {{context_str}} before anything has been summarized
+const LABEL_PLAYER = 'Player';        // speaker labels when Label Speakers by Name is off
+const LABEL_ASSISTANT = 'Assistant';
+const BATCH_EMPTY_SKIP = 'EMPTY_SKIP';  // summarizeOneBatchFromTurns: nothing to summarize, not a failure
+const ABORTED_BY_USER = 'Aborted by user';
+const ST_CHAT_COMPLETION_API = 'openai';  // SillyTavern's main_api value for Chat Completion
+
+/** Summarize When modes (#25). */
+const TRIGGER = Object.freeze({
+    TURNS: 'turns',                         // every N turns past Verbatim Turns
+    CONTEXT_FULL: 'contextFull',            // Cache Maximizer, keep Verbatim Turns
+    CONTEXT_FULL_TOKENS: 'contextFullTokens', // Cache Maximizer, keep Verbatim Tokens
+    TOKENS: 'tokens',                       // Verbatim Tokens + Allowed Growth
+});
 // const TRACE_MODE = true;  // ultra-verbose logging
 
 // ═══════════════════════════════════════════════════════════════════════
@@ -47,11 +67,24 @@ const TUNING = Object.freeze({
     retryMaxDelay:            60_000,   // ms — ceiling for exponential back-off
     retryBackoffMultiplier:   2,        // exponential growth factor
     retryableStatuses:        [429, 500, 502, 503, 504],
-    llmRequestTimeout:        120_000,  // ms — default for Request Timeout (settings.requestTimeoutSeconds)
     consecutiveFailureLimit:  3,        // catchup aborts after this many failures in a row
 
     // ── Backlog / Catchup ──────────────────────────────────────────
     backlogMultiplier:        2,        // overflow > turnsPerSummary × this triggers catchup dialog
+    messagesPerTurn:          2,        // a turn is roughly a user message plus a reply
+
+    // ── Token-Aware Pacing (#25) ───────────────────────────────────
+    charsPerTokenEstimate:    3.5,      // fallback when SillyTavern's tokenizer isn't available
+    tokenCacheMaxEntries:     5000,     // per-text token counts kept before the cache is cleared
+    tokensPerPromptMessage:   3,        // chat-completion overhead per message (role, separators)
+    recentUserMessages:       3,        // largest of these estimates the next user message
+    minUserMessageTokens:     50,       // floor for that estimate
+    contextSlackRatio:        0.01,     // headroom kept below the budget for counting differences
+
+    // ── Lineage ────────────────────────────────────────────────────
+    branchRepairMaxPasses:    1000,     // safety stop for un-merging past a branch point
+    reloadMatchMinRatio:      0.5,      // a reloaded chat must match this share of old messages to be remapped
+    sourceTreeMaxDepth:       12,       // Snippet Browser source tree nesting limit
 
     // ── Event Debouncing ───────────────────────────────────────────
     deletionSettleDelay:      2000,     // ms — wait after the last deletion before re-summarizing
@@ -101,7 +134,7 @@ const RETRY_CONFIG = Object.freeze({
 const defaultSettings = Object.freeze({
     enabled: true,
     verbatimTurns: 10,
-    triggerMode: 'turns',    // turns | contextFull | contextFullTokens | tokens (#25)
+    triggerMode: TRIGGER.TURNS,    // turns | contextFull | contextFullTokens | tokens (#25)
     verbatimTokens: 8000,    // token modes: verbatim history to keep after summarizing
     tokenAllowance: 4000,    // 'tokens' mode: growth allowed past verbatimTokens before summarizing
     turnsPerSummary: 3,
@@ -168,7 +201,7 @@ Write in short phrases, no more than 20; output must be a single line:`,
     traceMode: false,
 
     // ─── Connection Settings ─────────────────────────────────────
-    connectionSource: 'default',          // 'default' | 'profile' | 'ollama' | 'openai'
+    connectionSource: SOURCE.DEFAULT,     // see SOURCE in connectionutil.js
     requestTimeoutSeconds: 120,           // 0 = no limit; OpenAI Compatible: seconds without any streamed data (#50)
     summarizerResponseLength: 0,          // 0 = use preset default; set lower if you get "max_tokens > 4096 must have stream=true" errors
     connectionProfileId: '',              // ID of selected ST Connection Profile
@@ -255,7 +288,7 @@ function parseRetryAfter(error) {
 
 function isRetryableError(error) {
     if (error?.name === 'AbortError') return false;
-    if (error?.name === 'SummarizerTimeout') return !!error.retryable;
+    if (error instanceof SummarizerTimeout) return !!error.retryable;
 
     // ConnectionError from connectionutil.js carries an explicit retryable flag.
     if (error?.name === 'ConnectionError' && typeof error.retryable === 'boolean') {
@@ -651,7 +684,7 @@ async function repairIfBranched() {
         // 1. Merged snippets that reach past the branch point are taken apart
         //    into what they were made from, until every piece fits or is a leaf.
         let unmerged = 0;
-        for (let guard = 0; guard < 1000; guard++) {
+        for (let guard = 0; guard < TUNING.branchRepairMaxPasses; guard++) {
             let found = false;
             for (let l = store.layers.length - 1; l >= 1 && !found; l--) {
                 const idx = (store.layers[l] || []).findIndex(sn => isMerged(sn) && spanOf(sn) && spanOf(sn)[1] >= chatLength);
@@ -840,7 +873,7 @@ function regenerationContext(store, layerIdx, sn) {
     for (let i = store.layers.length - 1; i >= layerIdx; i--) {
         for (const other of store.layers[i] || []) if (other !== sn) parts.push(other.text);
     }
-    return parts.length ? parts.join(' ') : '(none yet)';
+    return parts.length ? parts.join(' ') : EMPTY_CONTEXT;
 }
 
 /** Order snippets for injection: deepest first, but by coverage when un-merging has mixed layers. */
@@ -892,7 +925,7 @@ function buildExportMeta(chat, store) {
     const ctx = SillyTavern.getContext();
     const anchorIdx = Math.min(Math.max(store.summarizedUpTo, 0), (chat?.length || 1) - 1);
     return {
-        format: 2,
+        format: EXPORT_FORMAT,
         chatId: ctx.getCurrentChatId?.() ?? null,
         chatLength: chat?.length ?? 0,
         anchor: getMessageAnchor(chat, anchorIdx),
@@ -1018,7 +1051,7 @@ async function importMemory(data) {
         updateUI();
         toastr.success(
             `Carried over ${total} snippets as earlier history. This chat's own memory and messages are unchanged.`,
-            'Summaryception',
+            TOAST_TITLE,
             { timeOut: TUNING.toastLong }
         );
         return;
@@ -1049,7 +1082,7 @@ async function importMemory(data) {
     updateUI();
     toastr.success(
         `Memory imported. ${countSnippets(store.layers)} snippets loaded, messages hidden up to index ${store.summarizedUpTo}.`,
-        'Summaryception',
+        TOAST_TITLE,
         { timeOut: TUNING.toastLong }
     );
 }
@@ -1079,7 +1112,7 @@ function getAssistantTurns(chat) {
         const isOurGhost = m.extra?.sc_ghosted === true;
         const isAssistant = !m.is_user && (!m.is_system || isOurGhost);
         if (isAssistant && m.mes && m.mes.trim().length > 0) {
-            turns.push({ index: i, mes: m.mes, name: m.name || 'Assistant' });
+            turns.push({ index: i, mes: m.mes, name: m.name || LABEL_ASSISTANT });
         }
     }
     return turns;
@@ -1090,7 +1123,7 @@ function getVisibleAssistantTurns(chat) {
     for (let i = 0; i < chat.length; i++) {
         const m = chat[i];
         if (!m.is_user && !m.is_system && !m.extra?.sc_ghosted && m.mes && m.mes.trim().length > 0) {
-            turns.push({ index: i, mes: m.mes, name: m.name || 'Assistant' });
+            turns.push({ index: i, mes: m.mes, name: m.name || LABEL_ASSISTANT });
         }
     }
     return turns;
@@ -1122,8 +1155,8 @@ function buildPassageFromRange(chat, startIdx, endIdx, stats = null) {
         // "assistant". Falls back to the generic labels if a name is missing.
         // Toggle off for the original generic labels.
         const speaker = useNames
-            ? (m.is_user ? (m.name || getPlayerName()) : (m.name || 'Assistant'))
-            : (m.is_user ? 'Player' : 'Assistant');
+            ? (m.is_user ? (m.name || getPlayerName()) : (m.name || LABEL_ASSISTANT))
+            : (m.is_user ? LABEL_PLAYER : LABEL_ASSISTANT);
 
         let text = m.mes;
         if (useRegex) {
@@ -1182,9 +1215,9 @@ function updatePassagePreview() {
     if (!plan) {
         info = 'Nothing waiting to be summarized.';
     } else {
-        const when = mode === 'contextFull' || mode === 'contextFullTokens'
+        const when = mode === TRIGGER.CONTEXT_FULL || mode === TRIGGER.CONTEXT_FULL_TOKENS
             ? 'due when the context fills'
-            : mode === 'tokens'
+            : mode === TRIGGER.TOKENS
                 ? 'due when unsummarized history passes your token limit'
                 : plan.due ? 'due now' : `due after ${plan.turnsUntilDue} more repl${plan.turnsUntilDue === 1 ? 'y' : 'ies'}`;
         const regex = s.applyRegexToPassage === false
@@ -1204,7 +1237,7 @@ function updatePassagePreview() {
  * of what's already been captured so it can avoid redundancy.
  *
  * @param {number} downToLayer - Include this layer and all layers above it
- * @returns {string} - Combined context string, or '(none yet)'
+ * @returns {string} - Combined context string, or EMPTY_CONTEXT
  */
 function buildFullContext(downToLayer = 0) {
     const store = getChatStore();
@@ -1218,7 +1251,7 @@ function buildFullContext(downToLayer = 0) {
         }
     }
 
-    return parts.length > 0 ? parts.join(' ') : '(none yet)';
+    return parts.length > 0 ? parts.join(' ') : EMPTY_CONTEXT;
 }
 
 // ─── Prompt Toggle Management ────────────────────────────────────────
@@ -1439,7 +1472,7 @@ function installPinButton() {
         if (!chat[idx]) return;
         const pinned = !isPinned(chat[idx]);
         await setMessagePinned(idx, pinned);
-        toastr.info(pinned ? 'Pinned — this message will stay visible.' : 'Unpinned.', 'Summaryception', { timeOut: TUNING.toastShort });
+        toastr.info(pinned ? 'Pinned — this message will stay visible.' : 'Unpinned.', TOAST_TITLE, { timeOut: TUNING.toastShort });
     });
     refreshPinButtons();
 }
@@ -1481,7 +1514,7 @@ function mapSnapshotToChat(old, chat) {
         while (k < chat.length && messageKey(chat[k]) !== key) k++;
         if (k < chat.length) { keyMap.push(k); j = k + 1; matched++; } else keyMap.push(-1);
     }
-    return matched >= old.length / 2 ? keyMap : null;
+    return matched >= old.length * TUNING.reloadMatchMinRatio ? keyMap : null;
 }
 
 /**
@@ -1766,7 +1799,7 @@ async function finishDeletionRepair() {
     if (tally.deeperChanged) parts.push(`${tally.deeperChanged} deeper snippet${tally.deeperChanged > 1 ? 's were' : ' was'} built from those turns; regenerate ${tally.deeperChanged > 1 ? 'them' : 'it'} in the Snippet Browser (marked ⚠️)`);
     if (tally.deep) parts.push('some deleted turns were in older merged snippets that can\'t be unpicked; edit those if needed');
     if (parts.length) {
-        routineToast('info', `Messages ${what} — ${parts.join('; ')}.`, 'Summaryception', { timeOut: TUNING.toastLong });
+        routineToast('info', `Messages ${what} — ${parts.join('; ')}.`, TOAST_TITLE, { timeOut: TUNING.toastLong });
     }
     if (stale) {
         await resummarizeStaleSnippets();
@@ -1816,14 +1849,14 @@ class SummarizerTimeout extends Error {
  * behind the request still running.
  */
 async function requestWithTimeout(s, systemPrompt, prompt, userSignal) {
-    const source = s.connectionSource || 'default';
-    const seconds = Number.isFinite(Number(s.requestTimeoutSeconds)) ? Number(s.requestTimeoutSeconds) : TUNING.llmRequestTimeout / 1000;
+    const source = s.connectionSource || SOURCE.DEFAULT;
+    const seconds = Number.isFinite(Number(s.requestTimeoutSeconds)) ? Number(s.requestTimeoutSeconds) : defaultSettings.requestTimeoutSeconds;
     const limitMs = Math.max(0, seconds) * 1000;
-    const streamed = source === 'openai';
-    const cancellable = source !== 'default';
+    const streamed = source === SOURCE.OPENAI;
+    const cancellable = source !== SOURCE.DEFAULT;
     // Ollama isn't streamed, so through SillyTavern's proxy a cancel can't reach it
     // until it has finished; like Default, a retry would queue behind it.
-    const retryable = cancellable && source !== 'ollama';
+    const retryable = cancellable && source !== SOURCE.OLLAMA;
     const attempt = new AbortController();
     let timer = null;
     let onUserAbort = null;
@@ -1845,7 +1878,7 @@ async function requestWithTimeout(s, systemPrompt, prompt, userSignal) {
         };
         arm();
         restart = arm;
-        onUserAbort = () => { clearTimeout(timer); attempt.abort(); reject(new Error('Aborted by user')); };
+        onUserAbort = () => { clearTimeout(timer); attempt.abort(); reject(new Error(ABORTED_BY_USER)); };
         if (userSignal.aborted) onUserAbort();
         else userSignal.addEventListener('abort', onUserAbort, { once: true });
     });
@@ -1881,14 +1914,14 @@ async function callSummarizer(storyTxt, contextStr, promptOverride = '') {
 
     const prompt = (promptOverride || s.summarizerUserPrompt)
         .replace('{{player_name}}', getPlayerName())
-        .replace('{{context_str}}', contextStr || '(none yet)')
+        .replace('{{context_str}}', contextStr || EMPTY_CONTEXT)
         .replace('{{story_txt}}', storyTxt);
 
     log('── Summarizer Call ──');
     log('Context str length:', contextStr.length, 'chars');
     log('Story txt length:', storyTxt.length, 'chars');
 
-    const isDefaultMode = !s.connectionSource || s.connectionSource === 'default';
+    const isDefaultMode = !s.connectionSource || s.connectionSource === SOURCE.DEFAULT;
     const snapshot = isDefaultMode ? snapshotPromptToggles() : null;
     if (isDefaultMode) disableAllPromptToggles();
 
@@ -1904,7 +1937,7 @@ async function callSummarizer(storyTxt, contextStr, promptOverride = '') {
 
             if (signal.aborted) {
                 log('Summarization aborted by user.');
-                toastr.warning('Summarization aborted.', 'Summaryception', { timeOut: TUNING.toastMedium });
+                toastr.warning('Summarization aborted.', TOAST_TITLE, { timeOut: TUNING.toastMedium });
                 return '';
             }
 
@@ -1945,9 +1978,9 @@ async function callSummarizer(storyTxt, contextStr, promptOverride = '') {
                     retryable: err?.retryable,
                 });
 
-                if (signal.aborted || err.message === 'Aborted by user') {
+                if (signal.aborted || err.message === ABORTED_BY_USER) {
                     log('Summarization aborted by user.');
-                    toastr.warning('Summarization aborted.', 'Summaryception', { timeOut: TUNING.toastMedium });
+                    toastr.warning('Summarization aborted.', TOAST_TITLE, { timeOut: TUNING.toastMedium });
                     return '';
                 }
 
@@ -1975,13 +2008,13 @@ async function callSummarizer(storyTxt, contextStr, promptOverride = '') {
                 }
 
                 const delaySec = (delay / 1000).toFixed(1);
-                const status = err?.name === 'SummarizerTimeout' ? 'timed out' : (err?.status || err?.response?.status || '?');
+                const status = err instanceof SummarizerTimeout ? 'timed out' : (err?.status || err?.response?.status || '?');
 
                 console.warn(LOG_PREFIX, `Attempt ${attempt + 1} failed (${status}). Retrying in ${delaySec}s...`, err.message || err);
 
                 routineToast('warning',
                     `API error (${status}). Retrying in ${delaySec}s... (${attempt + 1}/${RETRY_CONFIG.maxRetries})`,
-                    'Summaryception',
+                    TOAST_TITLE,
                     { timeOut: delay }
                 );
 
@@ -2002,10 +2035,10 @@ async function callSummarizer(storyTxt, contextStr, promptOverride = '') {
             ? `after ${retriesUsed} ${retriesUsed === 1 ? 'retry' : 'retries'}`
             : `(not retryable${lastError?.message ? `: ${lastError.message}` : ''})`;
         console.error(LOG_PREFIX, `Summarization failed ${failedHow}:`, lastError);
-        const timedOut = lastError?.name === 'SummarizerTimeout' ? ` ${lastError.message}` : '';
+        const timedOut = lastError instanceof SummarizerTimeout ? ` ${lastError.message}` : '';
         toastr.error(
-            `Summarization failed ${lastError?.name === 'SummarizerTimeout' && retriesUsed === 0 ? '(timed out)' : failedHow}${status ? ` (${status})` : ''}. Batch skipped — will retry on next trigger.${timedOut}`,
-            'Summaryception',
+            `Summarization failed ${lastError instanceof SummarizerTimeout && retriesUsed === 0 ? '(timed out)' : failedHow}${status ? ` (${status})` : ''}. Batch skipped — will retry on next trigger.${timedOut}`,
+            TOAST_TITLE,
             { timeOut: TUNING.toastError }
         );
         trace('<<< EXITING callSummarizer WITH FAILURE');
@@ -2029,7 +2062,7 @@ async function callSummarizer(storyTxt, contextStr, promptOverride = '') {
 // counted with SillyTavern's tokenizer, against Context Size minus Response
 // Length, so it follows whatever the user sets in SillyTavern.
 
-const TRIGGER_MODES = ['turns', 'contextFull', 'contextFullTokens', 'tokens'];
+const TRIGGER_MODES = Object.values(TRIGGER);
 let promptMeasure = null;    // { chatId, type, tokens, chatLen, nonSystem, dropped, stale }
 let measurePending = null;   // set by GENERATION_STARTED for the user's own generations
 let drainTarget = null;      // { chatId, keep } while summarizing down after a trigger
@@ -2042,7 +2075,7 @@ function currentChatId() {
 
 function triggerMode() {
     const m = getSettings().triggerMode;
-    return TRIGGER_MODES.includes(m) ? m : 'turns';
+    return TRIGGER_MODES.includes(m) ? m : TRIGGER.TURNS;
 }
 
 /** Summarized messages leave the prompt either way (hidden, or dropped by the interceptor with hiding off). */
@@ -2063,11 +2096,11 @@ async function countTokens(text) {
     let n;
     try {
         const ctx = SillyTavern.getContext();
-        n = typeof ctx.getTokenCountAsync === 'function' ? await ctx.getTokenCountAsync(str) : Math.ceil(str.length / 3.5);
+        n = typeof ctx.getTokenCountAsync === 'function' ? await ctx.getTokenCountAsync(str) : Math.ceil(str.length / TUNING.charsPerTokenEstimate);
     } catch {
-        n = Math.ceil(str.length / 3.5);
+        n = Math.ceil(str.length / TUNING.charsPerTokenEstimate);
     }
-    if (tokenCache.size > 5000) tokenCache.clear();
+    if (tokenCache.size > TUNING.tokenCacheMaxEntries) tokenCache.clear();
     tokenCache.set(key, n);
     return n;
 }
@@ -2080,7 +2113,7 @@ function messageTokens(m) {
 function getPromptBudget() {
     const ctx = SillyTavern.getContext();
     let max, response;
-    if (ctx.mainApi === 'openai') {
+    if (ctx.mainApi === ST_CHAT_COMPLETION_API) {
         const o = ctx.chatCompletionSettings || {};
         max = Number(o.openai_max_context) || Number($('#openai_max_context').val());
         response = Number(o.openai_max_tokens) || Number($('#openai_max_tokens').val()) || 0;
@@ -2145,13 +2178,13 @@ async function recordPromptMeasure(text, messageCount) {
     }, 0);
     promptMeasure = { chatId: pending.chatId, type: pending.type, tokens: 0, chatLen, nonSystem, dropped: 0, stale: false };
     const measure = promptMeasure;
-    measure.tokens = await countTokens(text) + messageCount * 3;
+    measure.tokens = await countTokens(text) + messageCount * TUNING.tokensPerPromptMessage;
     updateContextReadout();
 }
 
 function onChatCompletionPromptReady(data) {
     if (!measurePending || data?.dryRun || !Array.isArray(data?.chat)) return;
-    if (SillyTavern.getContext().mainApi !== 'openai') return;
+    if (SillyTavern.getContext().mainApi !== ST_CHAT_COMPLETION_API) return;
     const text = data.chat.map(m => typeof m?.content === 'string'
         ? m.content
         : Array.isArray(m?.content) ? m.content.map(p => p?.text ?? '').join('\n') : '').join('\n');
@@ -2160,7 +2193,7 @@ function onChatCompletionPromptReady(data) {
 
 function onTextPromptReady(data) {
     if (!measurePending || data?.dryRun || typeof data?.prompt !== 'string') return;
-    if (SillyTavern.getContext().mainApi === 'openai') return;   // also fired, with an empty prompt, for chat completion
+    if (SillyTavern.getContext().mainApi === ST_CHAT_COMPLETION_API) return;   // also fired, with an empty prompt, for chat completion
     recordPromptMeasure(data.prompt, 0);
 }
 
@@ -2176,11 +2209,11 @@ async function predictContext(chat) {
     let added = 0;
     for (let i = Math.max(0, from); i < chat.length; i++) if (inPrompt(chat[i])) added += await messageTokens(chat[i]);
     let userEst = 0, seen = 0;
-    for (let i = chat.length - 1; i >= 0 && seen < 3; i--) {
+    for (let i = chat.length - 1; i >= 0 && seen < TUNING.recentUserMessages; i--) {
         if (chat[i]?.is_user && inPrompt(chat[i])) { userEst = Math.max(userEst, await messageTokens(chat[i])); seen++; }
     }
-    userEst = Math.max(userEst, 50);
-    const slack = Math.ceil(budget.budget * 0.01);
+    userEst = Math.max(userEst, TUNING.minUserMessageTokens);
+    const slack = Math.ceil(budget.budget * TUNING.contextSlackRatio);
     const next = m.tokens + added + userEst + slack;
     return { ...budget, last: m.tokens, next, free: budget.budget - m.tokens, willOverflow: next > budget.budget || m.dropped > 0, dropped: m.dropped };
 }
@@ -2197,7 +2230,7 @@ function markPromptMeasureStale() {
 async function evaluatePacing(chat, visibleTurns) {
     const s = getSettings();
     const mode = effectiveTriggerMode();
-    if (mode === 'turns') return { mode, due: visibleTurns.length > s.verbatimTurns, keep: s.verbatimTurns };
+    if (mode === TRIGGER.TURNS) return { mode, due: visibleTurns.length > s.verbatimTurns, keep: s.verbatimTurns };
 
     const chatId = currentChatId();
     if (drainTarget?.chatId === chatId && visibleTurns.length > drainTarget.keep) {
@@ -2206,7 +2239,7 @@ async function evaluatePacing(chat, visibleTurns) {
     drainTarget = null;
 
     let fire = false, dropped = 0, ctxInfo = null;
-    if (mode === 'tokens') {
+    if (mode === TRIGGER.TOKENS) {
         fire = (await tailTokens(chat)) > (Number(s.verbatimTokens) || 0) + (Number(s.tokenAllowance) || 0);
     } else {
         ctxInfo = await predictContext(chat);
@@ -2214,20 +2247,20 @@ async function evaluatePacing(chat, visibleTurns) {
     }
     if (!fire) return { mode, due: false, keep: visibleTurns.length };
 
-    const keep = mode === 'contextFull'
+    const keep = mode === TRIGGER.CONTEXT_FULL
         ? s.verbatimTurns
         : (await turnsToKeepForTokens(chat, visibleTurns, Number(s.verbatimTokens) || 0)).keep;
     if (visibleTurns.length <= keep) {
         if (ctxInfo && contextFullWarnedFor !== chatId) {
             contextFullWarnedFor = chatId;
             routineToast('warning',
-                `The prompt is nearly full (${ctxInfo.last.toLocaleString()} of ${ctxInfo.budget.toLocaleString()} tokens) even with only your verbatim turns left, so SillyTavern will start dropping turns. Keep fewer verbatim ${mode === 'contextFull' ? 'turns' : 'tokens'}, or raise Context Size.`,
-                'Summaryception', { timeOut: TUNING.toastExtended });
+                `The prompt is nearly full (${ctxInfo.last.toLocaleString()} of ${ctxInfo.budget.toLocaleString()} tokens) even with only your verbatim turns left, so SillyTavern will start dropping turns. Keep fewer verbatim ${mode === TRIGGER.CONTEXT_FULL ? 'turns' : 'tokens'}, or raise Context Size.`,
+                TOAST_TITLE, { timeOut: TUNING.toastExtended });
         }
         return { mode, due: false, keep };
     }
     drainTarget = { chatId, keep };
-    const backlogMessages = 2 * s.turnsPerSummary * TUNING.backlogMultiplier;
+    const backlogMessages = TUNING.messagesPerTurn * s.turnsPerSummary * TUNING.backlogMultiplier;
     return { mode, due: true, keep, burst: true, backlog: dropped > backlogMessages };
 }
 
@@ -2235,7 +2268,7 @@ async function evaluatePacing(chat, visibleTurns) {
 async function forceKeepTarget(chat, visibleTurns) {
     const s = getSettings();
     const mode = effectiveTriggerMode();
-    if (mode === 'contextFullTokens' || mode === 'tokens') {
+    if (mode === TRIGGER.CONTEXT_FULL_TOKENS || mode === TRIGGER.TOKENS) {
         return (await turnsToKeepForTokens(chat, visibleTurns, Number(s.verbatimTokens) || 0)).keep;
     }
     return s.verbatimTurns;
@@ -2247,8 +2280,8 @@ async function drainTo(keep) {
     let visible = getAssistantTurns(chat).filter(t => isLiveTurn(chat, t.index));
     const total = visible.length - keep;
     if (total <= 0) { drainTarget = null; return; }
-    const why = effectiveTriggerMode() === 'tokens' ? 'Unsummarized history passed your limit' : 'Context nearly full';
-    routineToast('info', `${why} — summarizing ${total} turn${total === 1 ? '' : 's'}…`, 'Summaryception', { timeOut: TUNING.toastLong, progressBar: true });
+    const why = effectiveTriggerMode() === TRIGGER.TOKENS ? 'Unsummarized history passed your limit' : 'Context nearly full';
+    routineToast('info', `${why} — summarizing ${total} turn${total === 1 ? '' : 's'}…`, TOAST_TITLE, { timeOut: TUNING.toastLong, progressBar: true });
     const stopAtStart = stopCount;
     while (visible.length > keep) {
         if (stopCount !== stopAtStart) { drainTarget = null; return; }
@@ -2268,8 +2301,8 @@ async function pacingStatus() {
     const mode = effectiveTriggerMode();
     const { chat } = SillyTavern.getContext();
     if (!chat?.length) return '';
-    if (mode === 'turns') return '';
-    if (mode === 'tokens') {
+    if (mode === TRIGGER.TURNS) return '';
+    if (mode === TRIGGER.TOKENS) {
         const tail = await tailTokens(chat);
         const at = (Number(s.verbatimTokens) || 0) + (Number(s.tokenAllowance) || 0);
         return `Unsummarized history: ~${tail.toLocaleString()} tokens · summarizes past ${at.toLocaleString()}, down to ${Number(s.verbatimTokens).toLocaleString()}`;
@@ -2292,9 +2325,9 @@ function updateContextReadout() {
 function refreshPacingModeUI() {
     const m = triggerMode();
     $('#sc_trigger_mode').val(m);
-    $('#sc_row_verbatim_turns').toggle(m === 'turns' || m === 'contextFull');
-    $('#sc_row_verbatim_tokens').toggle(m === 'contextFullTokens' || m === 'tokens');
-    $('#sc_row_token_allowance').toggle(m === 'tokens');
+    $('#sc_row_verbatim_turns').toggle(m === TRIGGER.TURNS || m === TRIGGER.CONTEXT_FULL);
+    $('#sc_row_verbatim_tokens').toggle(m === TRIGGER.CONTEXT_FULL_TOKENS || m === TRIGGER.TOKENS);
+    $('#sc_row_token_allowance').toggle(m === TRIGGER.TOKENS);
     updateContextReadout();
 }
 
@@ -2437,7 +2470,7 @@ async function summarizeOneBatch(visibleTurns, { silent = false, maxTurns = Infi
 
         const contextStr = buildFullContext(0);
 
-        if (!silent) routineToast('info', `Summarizing ${batch.length} turn${batch.length > 1 ? 's' : ''}…`, 'Summaryception', {
+        if (!silent) routineToast('info', `Summarizing ${batch.length} turn${batch.length > 1 ? 's' : ''}…`, TOAST_TITLE, {
             timeOut: TUNING.toastMedium,
             progressBar: true,
         });
@@ -2475,7 +2508,7 @@ async function summarizeOneBatch(visibleTurns, { silent = false, maxTurns = Infi
             log('Could not save chat:', e);
         }
 
-        routineToast('success', `Summary saved (Layer 0: ${store.layers[0].length} snippets)`, 'Summaryception', { timeOut: TUNING.toastDefault });
+        routineToast('success', `Summary saved (Layer 0: ${store.layers[0].length} snippets)`, TOAST_TITLE, { timeOut: TUNING.toastDefault });
         trace('<<< EXITING summarizeOneBatch - SUCCESS');
         return true;
 
@@ -2538,7 +2571,7 @@ async function summarizeOneBatchFromTurns(visibleTurns, maxTurns = Infinity) {
         trace('  CRITICAL: passageStart > endIdx! This should never happen.');
         trace('  This likely means the batch was already summarized.');
         trace('<<< EXITING - passageStart > endIdx');
-        return 'EMPTY_SKIP';
+        return BATCH_EMPTY_SKIP;
     }
 
     trace('  About to call buildPassageFromRange...');
@@ -2555,7 +2588,7 @@ async function summarizeOneBatchFromTurns(visibleTurns, maxTurns = Infinity) {
             store.summarizedUpTo = Math.max(store.summarizedUpTo, endIdx);
             await saveChatStore();
 
-            return 'EMPTY_SKIP';
+            return BATCH_EMPTY_SKIP;
         }
 
         trace('  About to call buildFullContext...');
@@ -2670,7 +2703,7 @@ async function runCatchup(visibleTurns, overflow, keep = getSettings().verbatimT
                 trace('  >>> summarizeOneBatchFromTurns returned SUCCESS');
                 completed++;
                 consecutiveFailures = 0;
-            } else if (result === 'EMPTY_SKIP') {
+            } else if (result === BATCH_EMPTY_SKIP) {
                 trace('  >>> summarizeOneBatchFromTurns returned EMPTY_SKIP (skipping empty system/hidden cards)');
                 consecutiveFailures = 0;
             } else {
@@ -2679,7 +2712,7 @@ async function runCatchup(visibleTurns, overflow, keep = getSettings().verbatimT
                 consecutiveFailures++;
 
                 // A timed-out Default/Ollama request may still be running; another batch would queue behind it.
-                if (lastSummarizerFailure?.name === 'SummarizerTimeout' && !lastSummarizerFailure.retryable) {
+                if (lastSummarizerFailure instanceof SummarizerTimeout && !lastSummarizerFailure.retryable) {
                     trace('  Uncancellable timeout, stopping catch-up');
                     break;
                 }
@@ -2687,7 +2720,7 @@ async function runCatchup(visibleTurns, overflow, keep = getSettings().verbatimT
                 if (consecutiveFailures >= TUNING.consecutiveFailureLimit) {
                     toastr.error(
                         `${TUNING.consecutiveFailureLimit} consecutive failures — API may be down. Pausing catch-up. Progress saved; will resume on next message.`,
-                        'Summaryception',
+                        TOAST_TITLE,
                         { timeOut: TUNING.toastError }
                     );
                     trace(`  ${TUNING.consecutiveFailureLimit} consecutive failures, breaking`);
@@ -2709,19 +2742,19 @@ async function runCatchup(visibleTurns, overflow, keep = getSettings().verbatimT
         if (cancelled) {
             toastr.warning(
                 `Catch-up paused at ${completed}/${totalBatches}. Progress saved — will continue on next message.`,
-                'Summaryception',
+                TOAST_TITLE,
                 { timeOut: TUNING.toastLonger }
             );
         } else if (failed === 0) {
             toastr.success(
                 `Catch-up complete! ${completed} batches processed.`,
-                'Summaryception',
+                TOAST_TITLE,
                 { timeOut: TUNING.toastLong }
             );
         } else {
             toastr.warning(
                 `Catch-up finished. ${completed} succeeded, ${failed} failed (will retry on next trigger).`,
-                'Summaryception',
+                TOAST_TITLE,
                 { timeOut: TUNING.toastExtended }
             );
         }
@@ -2822,7 +2855,7 @@ async function maybePromoteLayer(layerIndex) {
 
         routineToast('info',
             `Seeded Layer ${layerIndex + 1} from Layer ${layerIndex} (free promotion)`,
-            'Summaryception',
+            TOAST_TITLE,
             { timeOut: TUNING.toastDefault }
         );
 
@@ -2841,7 +2874,7 @@ async function maybePromoteLayer(layerIndex) {
 
     routineToast('info',
         `Promoting ${toMerge.length} snippets: Layer ${layerIndex} → Layer ${layerIndex + 1}`,
-        'Summaryception',
+        TOAST_TITLE,
         { timeOut: TUNING.toastMedium, progressBar: true }
     );
 
@@ -3224,8 +3257,8 @@ function updateUI() {
         updateTraceAvailability();
         $('#sc_strip_patterns').val((s.stripPatterns || []).join('\n'));
         $('#sc_summarizer_response_length').val(s.summarizerResponseLength || 0);
-        $('#sc_request_timeout').val(s.requestTimeoutSeconds ?? 120);
-        $('#sc_request_timeout_val').text(formatDelay(s.requestTimeoutSeconds ?? 120));
+        $('#sc_request_timeout').val(s.requestTimeoutSeconds ?? defaultSettings.requestTimeoutSeconds);
+        $('#sc_request_timeout_val').text(formatDelay(s.requestTimeoutSeconds ?? defaultSettings.requestTimeoutSeconds));
 
         let ghostedCount = 0;
         try {
@@ -3306,7 +3339,7 @@ function snippetFlags(sn) {
 
 /** Read-only tree of the archived snippets a merged snippet was made from. */
 function renderSourceTree(store, sn, depth = 0) {
-    if (!isMerged(sn) || depth > 12) return '';
+    if (!isMerged(sn) || depth > TUNING.sourceTreeMaxDepth) return '';
     const kids = sn.sources.map(id => store.archive[id]).filter(Boolean);
     if (!kids.length) return '';
     let html = `<details class="sc-tree"><summary>Made from ${kids.length} snippet${kids.length === 1 ? '' : 's'}</summary>`;
@@ -3385,7 +3418,7 @@ function updateSnippetBrowser() {
                         sn.edited = true;
                         await saveChatStore();
                         updateInjection();
-                        toastr.success('Snippet updated', 'Summaryception', { timeOut: TUNING.toastShort });
+                        toastr.success('Snippet updated', TOAST_TITLE, { timeOut: TUNING.toastShort });
                     }
                     updateSnippetBrowser();
                 } else if (e.key === 'Escape') {
@@ -3399,7 +3432,7 @@ function updateSnippetBrowser() {
                     sn.edited = true;
                     await saveChatStore();
                     updateInjection();
-                    toastr.success('Snippet updated', 'Summaryception', { timeOut: TUNING.toastShort });
+                    toastr.success('Snippet updated', TOAST_TITLE, { timeOut: TUNING.toastShort });
                 }
                 updateSnippetBrowser();
             });
@@ -3422,7 +3455,7 @@ function updateSnippetBrowser() {
         if (!sn) return;
 
         if (isSummarizing) {
-            toastr.warning('Already summarizing. Please wait.', 'Summaryception');
+            toastr.warning('Already summarizing. Please wait.', TOAST_TITLE);
             return;
         }
 
@@ -3438,15 +3471,15 @@ function updateSnippetBrowser() {
 
         const btn = $(this);
         btn.prop('disabled', true).removeClass('fa-rotate-right').addClass('fa-spinner fa-spin');
-        toastr.info(`Regenerating ${what}…`, 'Summaryception', { timeOut: TUNING.toastMedium, progressBar: true });
+        toastr.info(`Regenerating ${what}…`, TOAST_TITLE, { timeOut: TUNING.toastMedium, progressBar: true });
 
         try {
             const ok = await regenerateSnippet(store, sn, layerIdx);
             await saveChatStore();
             updateInjection();
             updateUI();
-            if (ok) toastr.success(`Snippet regenerated (${what})`, 'Summaryception', { timeOut: TUNING.toastMedium });
-            else toastr.error('Regeneration failed — original snippet kept.', 'Summaryception');
+            if (ok) toastr.success(`Snippet regenerated (${what})`, TOAST_TITLE, { timeOut: TUNING.toastMedium });
+            else toastr.error('Regeneration failed — original snippet kept.', TOAST_TITLE);
         } finally {
             btn.prop('disabled', false).removeClass('fa-spinner fa-spin').addClass('fa-rotate-right');
         }
@@ -3475,7 +3508,7 @@ function updateSnippetBrowser() {
                 await saveChatStore();
                 updateInjection();
                 updateUI();
-                toastr.info(`Snippet removed; ${n} source snippet${n === 1 ? '' : 's'} put back in Layer ${layerIdx - 1}.`, 'Summaryception');
+                toastr.info(`Snippet removed; ${n} source snippet${n === 1 ? '' : 's'} put back in Layer ${layerIdx - 1}.`, TOAST_TITLE);
                 return;
             }
         } else if (target?.legacy) {
@@ -3495,7 +3528,7 @@ function updateSnippetBrowser() {
             await saveChatStore();
             updateInjection();
             updateUI();
-            toastr.info(`Snippet removed from Layer ${layerIdx}`, 'Summaryception');
+            toastr.info(`Snippet removed from Layer ${layerIdx}`, TOAST_TITLE);
         }
     });
 }
@@ -3553,13 +3586,13 @@ function bindUIEvents() {
         if (s.pauseSummarization) {
             toastr.info(
                 'Summarization paused. Existing summaries will continue to be injected. Use Force Summarize or unpause to catch up.',
-                'Summaryception',
+                TOAST_TITLE,
                 { timeOut: TUNING.toastLonger }
             );
         } else {
             toastr.info(
                 'Summarization resumed. Will process new turns automatically.',
-                'Summaryception',
+                TOAST_TITLE,
                 { timeOut: TUNING.toastMedium }
             );
         }
@@ -3631,7 +3664,7 @@ function bindUIEvents() {
         if ($(this).prop('checked')) {
             toastr.info(
                 'Message hiding disabled. Newly summarized messages will stay visible in the chat but are still left out of the prompt. Messages already hidden stay hidden.',
-                'Summaryception',
+                TOAST_TITLE,
                 { timeOut: TUNING.toastLonger }
             );
         }
@@ -3744,7 +3777,7 @@ function bindUIEvents() {
         saveSettings();
         updateInjection();
         updateUI();
-        toastr.success('Injection placement restored to the recommended default.', 'Summaryception', { timeOut: TUNING.toastMedium });
+        toastr.success('Injection placement restored to the recommended default.', TOAST_TITLE, { timeOut: TUNING.toastMedium });
     });
 
     $(document).on('click', '#sc_repair', async function () {
@@ -3770,7 +3803,7 @@ function bindUIEvents() {
         }
 
         if (candidates.length === 0) {
-            toastr.info('No orphaned messages found.', 'Summaryception', { timeOut: TUNING.toastMedium });
+            toastr.info('No orphaned messages found.', TOAST_TITLE, { timeOut: TUNING.toastMedium });
             return;
         }
 
@@ -3815,7 +3848,7 @@ function bindUIEvents() {
         updateUI();
         toastr.success(
             `Unhid ${repaired} orphaned message${repaired === 1 ? '' : 's'}. They are visible to the summarizer again.`,
-            'Summaryception',
+            TOAST_TITLE,
             { timeOut: TUNING.toastLonger }
         );
     });
@@ -3827,7 +3860,7 @@ function bindUIEvents() {
             await unghostAllMessages();
         } catch (e) {
             console.error(LOG_PREFIX, 'Error during unghost (continuing with clear):', e);
-            toastr.warning('Some messages could not be unghosted, but memory will still be cleared.', 'Summaryception');
+            toastr.warning('Some messages could not be unghosted, but memory will still be cleared.', TOAST_TITLE);
         }
 
         const store = getChatStore();
@@ -3848,7 +3881,7 @@ function bindUIEvents() {
         }
         updateInjection();
         updateUI();
-        toastr.success('Memory cleared & messages unghosted', 'Summaryception');
+        toastr.success('Memory cleared & messages unghosted', TOAST_TITLE);
     });
 
     $(document).on('click', '#sc_force_summarize', async function () {
@@ -3874,12 +3907,12 @@ function bindUIEvents() {
 
             const keep = await forceKeepTarget(chat, visibleTurns);
             if (visibleTurns.length <= keep) {
-                toastr.info('Nothing to summarize — visible turns are within the verbatim limit.', 'Summaryception');
+                toastr.info('Nothing to summarize — visible turns are within the verbatim limit.', TOAST_TITLE);
                 return;
             }
 
             const overflow = visibleTurns.length - keep;
-            toastr.info(`${overflow} turns to process. Starting...`, 'Summaryception', { timeOut: TUNING.toastDefault });
+            toastr.info(`${overflow} turns to process. Starting...`, TOAST_TITLE, { timeOut: TUNING.toastDefault });
 
             await runCatchup(visibleTurns, overflow, keep);
             drainTarget = null;
@@ -3893,11 +3926,11 @@ function bindUIEvents() {
 
     $(document).on('click', '#sc_stop_summarize', function () {
         if (!isSummarizing && !currentAbortController) {
-            toastr.info('Nothing is running.', 'Summaryception');
+            toastr.info('Nothing is running.', TOAST_TITLE);
             return;
         }
         abortSummarization();
-        toastr.warning('Summarization stopped. Progress has been saved.', 'Summaryception', { timeOut: TUNING.toastLong });
+        toastr.warning('Summarization stopped. Progress has been saved.', TOAST_TITLE, { timeOut: TUNING.toastLong });
         $(this).prop('disabled', true);
         setTimeout(() => $(this).prop('disabled', false), TUNING.stopButtonCooldown);
         updateUI();
@@ -3916,7 +3949,7 @@ function bindUIEvents() {
         a.download = `summaryception_${Date.now()}.json`;
         a.click();
         URL.revokeObjectURL(url);
-        toastr.success('Memory exported', 'Summaryception');
+        toastr.success('Memory exported', TOAST_TITLE);
     });
 
     $(document).on('click', '#sc_import', function () {
@@ -4002,7 +4035,7 @@ function bindUIEvents() {
     $(document).on('click', '#sc_custom_prompt_save', function () {
         const name = $('#sc_custom_prompt_name').val().trim();
         if (!name) {
-            toastr.warning('Enter a name for the prompt.', 'Summaryception');
+            toastr.warning('Enter a name for the prompt.', TOAST_TITLE);
             return;
         }
 
@@ -4011,7 +4044,7 @@ function bindUIEvents() {
 
         const promptText = $('#sc_summarizer_user_prompt').val();
         if (!promptText.trim()) {
-            toastr.warning('Prompt is empty — nothing to save.', 'Summaryception');
+            toastr.warning('Prompt is empty — nothing to save.', TOAST_TITLE);
             return;
         }
 
@@ -4024,7 +4057,7 @@ function bindUIEvents() {
 
         toastr.success(
             `Prompt "${name}" ${isOverwrite ? 'updated' : 'saved'}.`,
-            'Summaryception',
+            TOAST_TITLE,
             { timeOut: TUNING.toastDefault }
         );
     });
@@ -4033,14 +4066,14 @@ function bindUIEvents() {
     $(document).on('click', '#sc_custom_prompt_load', function () {
         const name = $('#sc_custom_prompt_slot').val();
         if (!name) {
-            toastr.warning('Select a saved prompt to load.', 'Summaryception');
+            toastr.warning('Select a saved prompt to load.', TOAST_TITLE);
             return;
         }
 
         const s = getSettings();
         const promptText = s.savedCustomPrompts?.[name];
         if (!promptText) {
-            toastr.error(`Prompt "${name}" not found.`, 'Summaryception');
+            toastr.error(`Prompt "${name}" not found.`, TOAST_TITLE);
             return;
         }
 
@@ -4051,14 +4084,14 @@ function bindUIEvents() {
         $('#sc_prompt_preset').val('custom');
         saveSettings();
 
-        toastr.success(`Loaded prompt "${name}".`, 'Summaryception', { timeOut: TUNING.toastDefault });
+        toastr.success(`Loaded prompt "${name}".`, TOAST_TITLE, { timeOut: TUNING.toastDefault });
     });
 
     // ── Custom Prompt: Delete named slot ──
     $(document).on('click', '#sc_custom_prompt_delete_slot', function () {
         const name = $('#sc_custom_prompt_slot').val();
         if (!name) {
-            toastr.warning('Select a saved prompt to delete.', 'Summaryception');
+            toastr.warning('Select a saved prompt to delete.', TOAST_TITLE);
             return;
         }
 
@@ -4071,14 +4104,14 @@ function bindUIEvents() {
         }
 
         updateCustomPromptSlots();
-        toastr.info(`Prompt "${name}" deleted.`, 'Summaryception', { timeOut: TUNING.toastDefault });
+        toastr.info(`Prompt "${name}" deleted.`, TOAST_TITLE, { timeOut: TUNING.toastDefault });
     });
 
     // ── Custom Prompt: Export as .txt ──
     $(document).on('click', '#sc_custom_prompt_export', function () {
         const promptText = $('#sc_summarizer_user_prompt').val();
         if (!promptText.trim()) {
-            toastr.warning('Prompt is empty — nothing to export.', 'Summaryception');
+            toastr.warning('Prompt is empty — nothing to export.', TOAST_TITLE);
             return;
         }
 
@@ -4089,7 +4122,7 @@ function bindUIEvents() {
         a.download = `summaryception_prompt_${Date.now()}.txt`;
         a.click();
         URL.revokeObjectURL(url);
-        toastr.success('Prompt exported.', 'Summaryception', { timeOut: TUNING.toastDefault });
+        toastr.success('Prompt exported.', TOAST_TITLE, { timeOut: TUNING.toastDefault });
     });
 
     // ── Custom Prompt: Import from .txt ──
@@ -4103,7 +4136,7 @@ function bindUIEvents() {
             try {
                 const text = await file.text();
                 if (!text.trim()) {
-                    toastr.warning('File is empty.', 'Summaryception');
+                    toastr.warning('File is empty.', TOAST_TITLE);
                     return;
                 }
 
@@ -4119,12 +4152,12 @@ function bindUIEvents() {
 
                 toastr.success(
                     `Prompt imported from "${file.name}".`,
-                    'Summaryception',
+                    TOAST_TITLE,
                     { timeOut: TUNING.toastMedium }
                 );
             } catch (err) {
                 console.error(LOG_PREFIX, err);
-                toastr.error('Import failed — check console.', 'Summaryception');
+                toastr.error('Import failed — check console.', TOAST_TITLE);
             }
         };
         input.click();
@@ -4133,8 +4166,8 @@ function bindUIEvents() {
     $(document).on('click', '#sc_reset_defaults', function () {
         if (!confirm(
             'Reset settings to defaults?\n\n' +
-            'This will reset sliders, prompts, injection placement and template, and strip patterns.\n' +
-            'It will NOT clear your summary memory or connection settings.'
+            'This will reset pacing, prompts (including merge prompts by layer, speaker names and regex), injection placement and template, strip patterns, response length, request timeout and debug logging.\n' +
+            'It will NOT clear your summary memory, saved custom prompts or connection settings.'
         )) return;
 
         const s = getSettings();
@@ -4144,6 +4177,7 @@ function bindUIEvents() {
         s.triggerMode = defaultSettings.triggerMode;
         s.verbatimTokens = defaultSettings.verbatimTokens;
         s.tokenAllowance = defaultSettings.tokenAllowance;
+        s.summarizeDelaySeconds = defaultSettings.summarizeDelaySeconds;
         s.turnsPerSummary = defaultSettings.turnsPerSummary;
         s.snippetsPerLayer = defaultSettings.snippetsPerLayer;
         s.snippetsPerPromotion = defaultSettings.snippetsPerPromotion;
@@ -4153,6 +4187,9 @@ function bindUIEvents() {
         s.summarizerSystemPrompt = defaultSettings.summarizerSystemPrompt;
         s.summarizerUserPrompt = defaultSettings.summarizerUserPrompt;
         s.promptPreset = defaultSettings.promptPreset;
+        s.layerPrompts = {};
+        s.useSpeakerNames = defaultSettings.useSpeakerNames;
+        s.applyRegexToPassage = defaultSettings.applyRegexToPassage;
         s.injectionTemplate = defaultSettings.injectionTemplate;
 
         // Reset injection placement
@@ -4175,7 +4212,7 @@ function bindUIEvents() {
 
         toastr.success(
             'Settings reset to defaults. Connection settings and summary memory were preserved.',
-            'Summaryception',
+            TOAST_TITLE,
             { timeOut: TUNING.toastLong }
         );
     });
@@ -4190,7 +4227,7 @@ function initConnectionUI() {
     // ── Source dropdown ──
     const sourceSelect = document.getElementById('summaryception_connection_source');
     if (sourceSelect) {
-        sourceSelect.value = s().connectionSource || 'default';
+        sourceSelect.value = s().connectionSource || SOURCE.DEFAULT;
         sourceSelect.addEventListener('change', () => {
             s().connectionSource = sourceSelect.value;
             save();
@@ -4288,7 +4325,7 @@ function initConnectionUI() {
     }
 
     // Set initial visibility
-    updateConnectionSubPanels(s().connectionSource || 'default');
+    updateConnectionSubPanels(s().connectionSource || SOURCE.DEFAULT);
 }
 
 function updateConnectionSubPanels(source) {
@@ -4309,7 +4346,7 @@ function updateConnectionSubPanels(source) {
     // Response length applies to the Default and Connection Profile sources (see sendSummarizerRequest)
     const responseLengthRow = document.getElementById('sc_response_length_row');
     if (responseLengthRow) {
-        responseLengthRow.style.display = (source === 'default' || source === 'profile') ? '' : 'none';
+        responseLengthRow.style.display = (source === SOURCE.DEFAULT || source === SOURCE.PROFILE) ? '' : 'none';
     }
 }
 
@@ -4360,11 +4397,11 @@ async function refreshOllamaModels() {
         }
 
         showConnectionStatus('success', `Found ${models.length} model(s)`);
-        toastr.success(`Found ${models.length} Ollama model(s)`, 'Summaryception');
+        toastr.success(`Found ${models.length} Ollama model(s)`, TOAST_TITLE);
     } catch (error) {
         console.error('[Summaryception] Failed to fetch Ollama models:', error);
         showConnectionStatus('error', `Failed: ${error.message}`);
-        toastr.error(`Failed to fetch Ollama models: ${error.message}`, 'Summaryception');
+        toastr.error(`Failed to fetch Ollama models: ${error.message}`, TOAST_TITLE);
     }
 }
 
@@ -4372,11 +4409,11 @@ async function testOpenAIConnectionHandler() {
     const s = getSettings();
 
     if (!s.openaiUrl) {
-        toastr.warning('Please enter an endpoint URL first.', 'Summaryception');
+        toastr.warning('Please enter an endpoint URL first.', TOAST_TITLE);
         return;
     }
     if (!s.openaiModel) {
-        toastr.warning('Please enter a model name first.', 'Summaryception');
+        toastr.warning('Please enter a model name first.', TOAST_TITLE);
         return;
     }
 
@@ -4386,10 +4423,10 @@ async function testOpenAIConnectionHandler() {
 
     if (result.success) {
         showConnectionStatus('success', result.message);
-        toastr.success(result.message, 'Summaryception');
+        toastr.success(result.message, TOAST_TITLE);
     } else {
         showConnectionStatus('error', result.message);
-        toastr.error(result.message, 'Summaryception');
+        toastr.error(result.message, TOAST_TITLE);
     }
 }
 
@@ -4504,6 +4541,6 @@ async function fetchProfilesFallback(selectElement, currentValue) {
         snapshotChat();
         updateInjection();
         updateUI();
-        console.log(LOG_PREFIX, 'v6.5.1 loaded. Connection Settings available');
+        console.log(LOG_PREFIX, 'v6.5.2 loaded. Connection Settings available');
     });
 })();
