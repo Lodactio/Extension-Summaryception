@@ -1,5 +1,5 @@
 /**
- * Summaryception v6.2.0 — Layered Recursive Summarization for SillyTavern
+ * Summaryception v6.3.0 — Layered Recursive Summarization for SillyTavern
  *
  * NON-DESTRUCTIVE: Uses SillyTavern's native /hide and /unhide commands
  * to exclude summarized messages from LLM context while keeping them
@@ -367,6 +367,8 @@ function getChatStore() {
     // Existing migrations
     if (!Array.isArray(store.layers)) store.layers = [];
     if (!Array.isArray(store.ghostedIndices)) store.ghostedIndices = [];
+    if (!store.archive || typeof store.archive !== 'object') store.archive = {};
+    if (store.lineage !== LINEAGE_VERSION) migrateLineage(store);
 
     // Migrate summarizedUpTo if missing/invalid (e.g. store written by
     // another version of the extension). Comparing against undefined
@@ -641,24 +643,42 @@ async function repairIfBranched() {
         const oldSummarizedUpTo = store.summarizedUpTo;
         log(`Branch detected! summarizedUpTo (${oldSummarizedUpTo}) >= chat length (${chatLength}). Repairing...`);
 
-        // Find the safe cutoff — the last message index that actually exists
-        const safeCutoff = chatLength - 1;
-
-        // Remove Layer 0 snippets whose turnRange extends beyond the branch point
-        if (store.layers[0]) {
-            const before = store.layers[0].length;
-            store.layers[0] = store.layers[0].filter(sn => {
-                if (!sn.turnRange) return true; // promoted snippets without turnRange are kept
-                return sn.turnRange[1] < chatLength;
-            });
-            const removed = before - store.layers[0].length;
-            if (removed > 0) {
-                log(`Removed ${removed} Layer 0 snippets that referenced turns beyond branch point`);
+        // 1. Merged snippets that reach past the branch point are taken apart
+        //    into what they were made from, until every piece fits or is a leaf.
+        let unmerged = 0;
+        for (let guard = 0; guard < 1000; guard++) {
+            let found = false;
+            for (let l = store.layers.length - 1; l >= 1 && !found; l--) {
+                const idx = (store.layers[l] || []).findIndex(sn => isMerged(sn) && spanOf(sn) && spanOf(sn)[1] >= chatLength);
+                if (idx >= 0) { unmergeSnippet(store, l, idx); unmerged++; found = true; }
             }
+            if (!found) break;
         }
 
-        // Recalculate summarizedUpTo based on remaining snippets
-        store.summarizedUpTo = lastLayer0TurnEnd(store);
+        // 2. Leaves (any layer) past the branch point are dropped; ones that
+        //    straddle it are cut back and re-summarized.
+        let removed = 0, clipped = 0;
+        for (let l = 0; l < store.layers.length; l++) {
+            store.layers[l] = (store.layers[l] || []).filter(sn => {
+                if (!isLeaf(sn)) return true;   // pre-6.3 merged snippets: coverage unknown, kept
+                if (sn.turnRange[0] >= chatLength) { removed++; return false; }
+                if (sn.turnRange[1] >= chatLength) {
+                    sn.turnRange = [sn.turnRange[0], chatLength - 1];
+                    sn.span = [...sn.turnRange];
+                    sn.stale = true;
+                    clipped++;
+                }
+                return true;
+            });
+        }
+        recomputeLineage(store);
+        pruneArchive(store);
+        log(`Branch repair: ${unmerged} merged snippets taken apart, ${removed} removed, ${clipped} cut back`);
+
+        // Recalculate summarizedUpTo from what's still covered
+        const ends = store.layers.flatMap(l => (l || []).map(sn => spanOf(sn)?.[1])).filter(Number.isInteger);
+        store.summarizedUpTo = ends.length ? Math.max(...ends) : Math.min(oldSummarizedUpTo, chatLength - 1);
+        if (clipped) setTimeout(() => resummarizeStaleSnippets().then(() => { updateInjection(); updateUI(); }), 0);
 
         // Trim ghostedIndices to only include valid indices
         if (store.ghostedIndices) {
@@ -675,6 +695,161 @@ async function repairIfBranched() {
             { timeOut: TUNING.toastExtended }
         );
     }
+}
+
+// ─── Snippet Lineage (#43) ───────────────────────────────────────────
+// Every snippet has an id and `span` (first and last chat message it covers).
+// Leaves were summarized from messages and keep `turnRange`; merged snippets
+// keep `sources` (ids of the snippets they were made from). Merged-away
+// snippets move to store.archive instead of being thrown away, so any snippet
+// can be regenerated from its original input, and deleting one can put its
+// sources back. Snippets merged before 6.3 have no sources: `legacy: true`.
+
+const LINEAGE_VERSION = 1;
+
+function newSnippetId() {
+    return `sn_${Date.now().toString(36)}${Math.random().toString(36).slice(2, 7)}`;
+}
+
+const isLeaf = (sn) => Array.isArray(sn?.turnRange);
+const isMerged = (sn) => Array.isArray(sn?.sources);
+const spanOf = (sn) => (Array.isArray(sn?.span) ? sn.span : isLeaf(sn) ? sn.turnRange : null);
+
+function migrateLineage(store) {
+    for (const layer of store.layers) {
+        for (const sn of layer || []) {
+            if (!sn) continue;
+            if (!sn.id) sn.id = newSnippetId();
+            if (isLeaf(sn)) sn.span = [...sn.turnRange];
+            else if (!isMerged(sn) && !sn.imported && (sn.mergedCount || sn.fromLayer !== undefined)) sn.legacy = true;
+        }
+    }
+    store.lineage = LINEAGE_VERSION;
+}
+
+/** Every snippet, active or archived, with where it lives. */
+function* allSnippets(store) {
+    for (let l = 0; l < store.layers.length; l++) {
+        for (const sn of store.layers[l] || []) if (sn) yield { sn, layer: l, active: true };
+    }
+    for (const sn of Object.values(store.archive || {})) yield { sn, layer: sn.layer ?? null, active: false };
+}
+
+/** Leaves (snippets summarized straight from messages) under a snippet, itself included. */
+function leavesUnder(store, sn, out = [], seen = new Set()) {
+    if (!sn || seen.has(sn.id)) return out;
+    seen.add(sn.id);
+    if (isLeaf(sn)) out.push(sn);
+    for (const id of sn.sources || []) leavesUnder(store, store.archive[id], out, seen);
+    return out;
+}
+
+/**
+ * Bring merged snippets in line with their sources: span is the union of the
+ * sources' spans, and `sourcesChanged` is set when a source (at any depth)
+ * lost messages or was deleted along with its messages.
+ */
+function recomputeLineage(store) {
+    const memo = new Map();
+    const visit = (sn) => {
+        if (!sn) return { span: null, changed: true };
+        if (memo.has(sn.id)) return memo.get(sn.id);
+        memo.set(sn.id, { span: spanOf(sn), changed: false });   // cycle guard
+        let result;
+        if (isMerged(sn)) {
+            let lo = Infinity, hi = -Infinity, changed = false;
+            for (const id of sn.sources) {
+                const r = visit(store.archive[id]);
+                if (r.changed) changed = true;
+                if (r.span) { lo = Math.min(lo, r.span[0]); hi = Math.max(hi, r.span[1]); }
+            }
+            sn.span = lo <= hi ? [lo, hi] : null;
+            if (changed) sn.sourcesChanged = true;
+            result = { span: sn.span, changed: changed || !!sn.sourcesChanged };
+        } else {
+            if (isLeaf(sn)) sn.span = [...sn.turnRange];
+            result = { span: spanOf(sn), changed: !!(sn.stale || sn.gone) };
+        }
+        memo.set(sn.id, result);
+        return result;
+    };
+    for (const { sn } of allSnippets(store)) visit(sn);
+}
+
+/** Drop archived snippets no active snippet is built from any more. */
+function pruneArchive(store) {
+    const keep = new Set();
+    const mark = (id) => {
+        if (keep.has(id) || !store.archive[id]) return;
+        keep.add(id);
+        for (const s of store.archive[id].sources || []) mark(s);
+    };
+    for (const layer of store.layers) for (const sn of layer || []) for (const id of sn?.sources || []) mark(id);
+    for (const id of Object.keys(store.archive)) if (!keep.has(id)) delete store.archive[id];
+}
+
+/** Insert snippets into a layer in chronological (span) order. */
+function insertBySpan(layer, items) {
+    for (const item of items) {
+        const start = spanOf(item)?.[0];
+        let at = 0;
+        if (Number.isInteger(start)) {
+            at = layer.length;
+            for (let i = 0; i < layer.length; i++) {
+                const s = spanOf(layer[i])?.[0];
+                if (Number.isInteger(s) && s > start) { at = i; break; }
+            }
+        }
+        layer.splice(at, 0, item);
+    }
+}
+
+/**
+ * Replace a merged snippet with the snippets it was made from, back in the
+ * layer below. Returns how many were restored (0 if it has no sources left).
+ */
+function unmergeSnippet(store, layerIdx, snippetIdx) {
+    const layer = store.layers[layerIdx];
+    const sn = layer?.[snippetIdx];
+    if (!isMerged(sn) || layerIdx < 1) return 0;
+    const children = sn.sources.map(id => store.archive[id]).filter(c => c && !c.gone);
+    layer.splice(snippetIdx, 1);
+    if (!store.layers[layerIdx - 1]) store.layers[layerIdx - 1] = [];
+    for (const c of children) {
+        delete store.archive[c.id];
+        delete c.layer;
+    }
+    insertBySpan(store.layers[layerIdx - 1], children);
+    pruneArchive(store);
+    return children.length;
+}
+
+/** Text the summarizer had when it made a merged snippet (deleted-message sources left out). */
+function mergedSourceText(store, sn) {
+    return sn.sources.map(id => store.archive[id]).filter(c => c && !c.gone).map(c => c.text).join(' ');
+}
+
+/** Context for regenerating a snippet at layerIdx: that layer and deeper, minus the snippet itself. */
+function regenerationContext(store, layerIdx, sn) {
+    const parts = [];
+    for (let i = store.layers.length - 1; i >= layerIdx; i--) {
+        for (const other of store.layers[i] || []) if (other !== sn) parts.push(other.text);
+    }
+    return parts.length ? parts.join(' ') : '(none yet)';
+}
+
+/** Order snippets for injection: deepest first, but by coverage when un-merging has mixed layers. */
+function orderedActiveSnippets(store) {
+    const list = [];
+    for (let i = store.layers.length - 1; i >= 0; i--) for (const sn of store.layers[i] || []) if (sn) list.push(sn);
+    let carry = -Infinity;
+    const keyed = list.map((sn, i) => {
+        const s = spanOf(sn)?.[0];
+        if (Number.isInteger(s)) carry = s;
+        return { sn, key: carry, i };
+    });
+    keyed.sort((a, b) => (a.key - b.key) || (a.i - b.i));
+    return keyed.map(k => k.sn);
 }
 
 // ─── Memory Export / Import ──────────────────────────────────────────
@@ -788,10 +963,27 @@ async function importMemory(data) {
     }
 
     if (mode === 'background') {
-        const stripped = data.layers.map(layer => (Array.isArray(layer) ? layer : []).map(sn => {
-            const { turnRange, ...rest } = sn || {};
-            return { ...rest, text: String(rest.text ?? ''), imported: true };
-        }));
+        // Fresh ids (so importing twice can't collide), no turn ranges (they
+        // point at the other chat's messages). Their archive comes along, so
+        // imported merged snippets can still be regenerated from their sources.
+        const idMap = new Map();
+        const newId = (old) => {
+            if (!old) return newSnippetId();
+            if (!idMap.has(old)) idMap.set(old, newSnippetId());
+            return idMap.get(old);
+        };
+        const strip = (sn) => {
+            const { turnRange, span, stale, ...rest } = sn || {};
+            const out = { ...rest, id: newId(rest.id), text: String(rest.text ?? ''), imported: true, span: null };
+            if (Array.isArray(rest.sources)) out.sources = rest.sources.map(newId);
+            return out;
+        };
+        // Earlier imports' archive entries go; pruneArchive below clears them.
+        for (const sn of Object.values(data.archive || {})) {
+            const c = strip(sn);
+            store.archive[c.id] = c;
+        }
+        const stripped = data.layers.map(layer => (Array.isArray(layer) ? layer : []).map(strip));
         // Replace earlier imports, keep this chat's own snippets after the imported ones.
         const depth = Math.max(stripped.length, store.layers.length);
         const merged = [];
@@ -800,6 +992,7 @@ async function importMemory(data) {
             merged.push([...(stripped[i] || []), ...own]);
         }
         store.layers = merged;
+        pruneArchive(store);
         await saveChatStore();
         updateInjection();
         updateUI();
@@ -815,6 +1008,9 @@ async function importMemory(data) {
     await unghostAllMessages();
     const lastIdx = (chat?.length ?? 0) - 1;
     store.layers = data.layers;
+    store.archive = data.archive && typeof data.archive === 'object' ? data.archive : {};
+    store.lineage = data.lineage;
+    if (store.lineage !== LINEAGE_VERSION) migrateLineage(store);
     store.summarizedUpTo = Math.min(Number.isInteger(data.summarizedUpTo) ? data.summarizedUpTo : -1, lastIdx);
     store.ghostedIndices = (data.ghostedIndices || []).filter(i => Number.isInteger(i) && i <= lastIdx);
 
@@ -1300,51 +1496,74 @@ async function reconcileChatIndices() {
     const store = getChatStore();
     let removed = 0, stale = 0;
 
-    // Deleted turns that were summarized but aren't in any Layer 0 snippet have
-    // already been merged into deeper layers, which can't be unpicked.
-    const inLayer0 = new Set();
-    for (const sn of store.layers[0] || []) {
-        if (sn?.turnRange) for (let i = sn.turnRange[0]; i <= sn.turnRange[1]; i++) inLayer0.add(i);
+    // Deleted turns that were summarized but aren't covered by any snippet with
+    // lineage are inside pre-6.3 merged snippets, which can't be unpicked.
+    const covered = new Set();
+    for (const { sn } of allSnippets(store)) {
+        if (isLeaf(sn)) for (let i = sn.turnRange[0]; i <= sn.turnRange[1]; i++) covered.add(i);
     }
-    const deep = deletedOld.filter(i => i <= store.summarizedUpTo && !inLayer0.has(i) && !old[i]?.is_user).length;
+    const deep = deletedOld.filter(i => i <= store.summarizedUpTo && !covered.has(i) && !old[i]?.is_user).length;
 
-    if (store.layers[0]) {
+    /** Remap a leaf's range. Returns 'gone' (all its messages deleted), 'partial' or 'ok'. */
+    const remapLeaf = (sn) => {
+        const [a, b] = sn.turnRange;
+        const survivors = [];
+        let lost = 0;
+        for (let i = a; i <= b; i++) {
+            const j = mapIdx(i);
+            if (j >= 0) survivors.push(j); else lost++;
+        }
+        if (survivors.length === 0) return 'gone';
+        sn.turnRange = [Math.min(...survivors), Math.max(...survivors)];
+        sn.span = [...sn.turnRange];
+        return lost > 0 ? 'partial' : 'ok';
+    };
+
+    // Active leaves, at any layer (seeds keep their turn range when moved down).
+    for (let l = 0; l < store.layers.length; l++) {
         const kept = [];
-        for (const sn of store.layers[0]) {
-            if (!sn?.turnRange) { kept.push(sn); continue; }
-            const [a, b] = sn.turnRange;
-            const survivors = [];
-            let lost = 0;
-            for (let i = a; i <= b; i++) {
-                const j = mapIdx(i);
-                if (j >= 0) survivors.push(j); else lost++;
-            }
-            if (survivors.length === 0) { removed++; continue; }
-            sn.turnRange = [Math.min(...survivors), Math.max(...survivors)];
-            if (lost > 0) { sn.stale = true; stale++; }
+        for (const sn of store.layers[l] || []) {
+            if (!isLeaf(sn)) { kept.push(sn); continue; }
+            const r = remapLeaf(sn);
+            if (r === 'gone') { removed++; continue; }
+            if (r === 'partial') { sn.stale = true; stale++; }
             kept.push(sn);
         }
-        store.layers[0] = kept;
+        store.layers[l] = kept;
     }
+
+    // Archived leaves: what deeper snippets were made from.
+    for (const sn of Object.values(store.archive)) {
+        if (!isLeaf(sn) || sn.gone) continue;
+        const r = remapLeaf(sn);
+        if (r === 'gone') { sn.gone = true; delete sn.turnRange; sn.span = null; }
+        else if (r === 'partial') sn.stale = true;
+    }
+    const changedBefore = new Set([...allSnippets(store)].filter(x => x.active && x.sn.sourcesChanged).map(x => x.sn.id));
+    recomputeLineage(store);
+    const deeperChanged = [...allSnippets(store)].filter(x => x.active && x.sn.sourcesChanged && !changedBefore.has(x.sn.id)).length;
 
     store.summarizedUpTo = store.summarizedUpTo >= 0 ? mapFloor(store.summarizedUpTo) : -1;
     store.ghostedIndices = store.ghostedIndices.map(mapIdx).filter(i => i >= 0);
 
     await saveChatStore();
     snapshotChat();
-    log(`Reconciled ${deletedOld.length} deleted / moved messages: ${removed} snippets removed, ${stale} need re-summary; summarizedUpTo → ${store.summarizedUpTo}`);
-    return { deleted: deletedOld.length, removed, stale, deep };
+    log(`Reconciled ${deletedOld.length} deleted / moved messages: ${removed} snippets removed, ${stale} need re-summary, ${deeperChanged} deeper snippets affected; summarizedUpTo → ${store.summarizedUpTo}`);
+    return { deleted: deletedOld.length, removed, stale, deep, deeperChanged };
 }
 
-/** Re-summarize Layer 0 snippets flagged stale, in place. */
+function activeStaleLeaves(store) {
+    return store.layers.flatMap(l => (l || []).filter(sn => isLeaf(sn) && sn.stale));
+}
+
+/** Re-summarize active leaf snippets (any layer) flagged stale, in place. */
 async function resummarizeStaleSnippets() {
     const s = getSettings();
     if (!s.enabled || s.pauseSummarization || isSummarizing) return 0;
     const store = getChatStore();
     const { chat } = SillyTavern.getContext();
     let done = 0;
-    for (const sn of [...(store.layers[0] || [])]) {
-        if (!sn?.stale || !sn.turnRange) continue;
+    for (const sn of activeStaleLeaves(store)) {
         const ok = await resummarizeSnippet(sn, chat, store);
         if (!ok) break;
         done++;
@@ -1352,22 +1571,58 @@ async function resummarizeStaleSnippets() {
     return done;
 }
 
+/**
+ * Regenerate any snippet: a leaf from its chat messages, a merged snippet from
+ * the snippets it was made from (rebuilding first any underneath that lost
+ * turns). Returns true on success.
+ */
+async function regenerateSnippet(store, sn, layerIdx) {
+    const { chat } = SillyTavern.getContext();
+    if (isLeaf(sn)) return resummarizeSnippet(sn, chat, store);
+    if (!isMerged(sn)) return false;
+
+    for (const id of sn.sources) {
+        const c = store.archive[id];
+        if (!c || c.gone) continue;
+        if ((isLeaf(c) && c.stale) || (isMerged(c) && c.sourcesChanged)) {
+            if (!await regenerateSnippet(store, c, Math.max(0, layerIdx - 1))) return false;
+        }
+    }
+
+    const storyTxt = mergedSourceText(store, sn);
+    if (!storyTxt.trim()) return false;
+    isSummarizing = true;
+    try {
+        const text = await callSummarizer(storyTxt, regenerationContext(store, layerIdx, sn));
+        if (!text) return false;
+        sn.text = text;
+        sn.timestamp = Date.now();
+        sn.regenerated = true;
+        delete sn.sourcesChanged;
+        // Sources whose messages were all deleted aren't part of it any more.
+        sn.sources = sn.sources.filter(id => store.archive[id] && !store.archive[id].gone);
+        sn.mergedCount = sn.sources.length;
+        pruneArchive(store);
+        recomputeLineage(store);
+        await saveChatStore();
+        return true;
+    } finally {
+        isSummarizing = false;
+    }
+}
+
 /** Regenerate one snippet's text from its turn range. Returns true on success. */
 async function resummarizeSnippet(sn, chat, store) {
     const [rangeStart, rangeEnd] = sn.turnRange;
     const storyTxt = buildPassageFromRange(chat, rangeStart, rangeEnd);
     if (!storyTxt.trim()) {
-        store.layers[0] = store.layers[0].filter(x => x !== sn);
+        const wasActive = store.layers.some(l => (l || []).includes(sn));
+        store.layers = store.layers.map(l => (l || []).filter(x => x !== sn));
+        if (!wasActive) { sn.gone = true; delete sn.turnRange; sn.span = null; delete sn.stale; }
         await saveChatStore();
         return true;
     }
-    const contextParts = [];
-    for (let i = store.layers.length - 1; i >= 0; i--) {
-        for (const other of store.layers[i] || []) {
-            if (other !== sn) contextParts.push(other.text);
-        }
-    }
-    const contextStr = contextParts.length > 0 ? contextParts.join(' ') : '(none yet)';
+    const contextStr = regenerationContext(store, 0, sn);
 
     isSummarizing = true;
     try {
@@ -1394,9 +1649,10 @@ async function onChatMutated() {
     try {
         const result = await reconcileChatIndices();
         if (!result) return;
-        deletionTally = deletionTally || { removed: 0, deep: 0 };
+        deletionTally = deletionTally || { removed: 0, deep: 0, deeperChanged: 0 };
         deletionTally.removed += result.removed;
         deletionTally.deep += result.deep;
+        deletionTally.deeperChanged += result.deeperChanged;
         updateInjection();
         updateUI();
         clearTimeout(deletionTimer);
@@ -1407,13 +1663,14 @@ async function onChatMutated() {
 }
 
 async function finishDeletionRepair() {
-    const tally = deletionTally || { removed: 0, deep: 0 };
+    const tally = deletionTally || { removed: 0, deep: 0, deeperChanged: 0 };
     deletionTally = null;
-    const stale = (getChatStore().layers[0] || []).filter(sn => sn?.stale).length;
+    const stale = activeStaleLeaves(getChatStore()).length;
     const parts = [];
     if (tally.removed) parts.push(`removed ${tally.removed} snippet${tally.removed > 1 ? 's' : ''} for the deleted turns`);
     if (stale) parts.push(`re-summarizing ${stale} that lost some turns`);
-    if (tally.deep) parts.push('some deleted turns were already merged into deeper layers; edit those snippets if needed');
+    if (tally.deeperChanged) parts.push(`${tally.deeperChanged} deeper snippet${tally.deeperChanged > 1 ? 's were' : ' was'} built from deleted turns; regenerate ${tally.deeperChanged > 1 ? 'them' : 'it'} in the Snippet Browser (marked ⚠️)`);
+    if (tally.deep) parts.push('some deleted turns were in older merged snippets that can\'t be unpicked; edit those if needed');
     if (parts.length) {
         routineToast('info', `Messages deleted — ${parts.join('; ')}.`, 'Summaryception', { timeOut: TUNING.toastLong });
     }
@@ -1733,8 +1990,10 @@ async function summarizeOneBatch(visibleTurns) {
         }
 
         store.layers[0].push({
+            id: newSnippetId(),
             text: summary,
             turnRange: [passageStart, endIdx],
+            span: [passageStart, endIdx],
             timestamp: Date.now(),
         });
 
@@ -1851,8 +2110,10 @@ async function summarizeOneBatchFromTurns(visibleTurns) {
         }
 
         store.layers[0].push({
+            id: newSnippetId(),
             text: summary,
             turnRange: [passageStart, endIdx],
+            span: [passageStart, endIdx],
             timestamp: Date.now(),
         });
 
@@ -2080,6 +2341,7 @@ async function maybePromoteLayer(layerIndex) {
 
     if (destLayer.length === 0) {
         const seed = layer.shift();
+        if (!seed.id) seed.id = newSnippetId();
         seed.promoted = true;
         seed.seedFromLayer = layerIndex;
         destLayer.push(seed);
@@ -2117,10 +2379,26 @@ async function maybePromoteLayer(layerIndex) {
         return;
     }
 
+    // Keep the merged snippets in the archive so this one can be regenerated
+    // from them, or deleted with them put back.
+    const sources = [];
+    let lo = Infinity, hi = -Infinity;
+    for (const child of toMerge) {
+        if (!child.id) child.id = newSnippetId();
+        child.layer = layerIndex;
+        store.archive[child.id] = child;
+        sources.push(child.id);
+        const sp = spanOf(child);
+        if (sp) { lo = Math.min(lo, sp[0]); hi = Math.max(hi, sp[1]); }
+    }
+
     destLayer.push({
+        id: newSnippetId(),
         text: metaSummary,
         fromLayer: layerIndex,
         mergedCount: toMerge.length,
+        sources,
+        span: lo <= hi ? [lo, hi] : null,
         timestamp: Date.now(),
     });
 
@@ -2142,21 +2420,9 @@ function assembleSummaryBlock() {
 
     if (!store.layers || store.layers.every(l => !l || l.length === 0)) return '';
 
-    const snippets = [];
-
-    for (let i = store.layers.length - 1; i >= 1; i--) {
-        const layer = store.layers[i];
-        if (!layer || layer.length === 0) continue;
-        for (const sn of layer) {
-            snippets.push(sn.text);
-        }
-    }
-
-    if (store.layers[0] && store.layers[0].length > 0) {
-        for (const sn of store.layers[0]) {
-            snippets.push(sn.text);
-        }
-    }
+    // Deepest (oldest) first, as before; ordered by coverage so snippets put
+    // back by un-merging still read chronologically.
+    const snippets = orderedActiveSnippets(store).map(sn => sn.text);
 
     if (snippets.length === 0) return '';
 
@@ -2372,6 +2638,7 @@ function registerSlashCommands() {
 
                 const store = getChatStore();
                 store.layers.length = 0;
+                store.archive = {};
                 store.summarizedUpTo = -1;
                 store.ghostedIndices = [];
 
@@ -2561,17 +2828,19 @@ function updateSnippetBrowser() {
             html += `<div class="sc-browser-layer"><div class="sc-browser-layer-title">${label}</div>`;
             for (let j = 0; j < layer.length; j++) {
                 const sn = layer[j];
-                const rangeStr = sn.turnRange
-                    ? `turns ${sn.turnRange[0]}–${sn.turnRange[1]}`
-                    : sn.imported
-                        ? 'imported'
-                    : sn.mergedCount
-                        ? `merged ${sn.mergedCount} from L${sn.fromLayer}`
-                        : '';
-                const seedStr = (sn.promoted ? ' 🌱' : '') + (sn.stale ? ' ⚠️ lost turns, needs regenerating' : '');
-                const canRedo = (i === 0 && sn.turnRange);
+                const span = spanOf(sn);
+                const parts = [];
+                if (span) parts.push(`turns ${span[0]}–${span[1]}`);
+                if (isMerged(sn)) parts.push(`from ${sn.sources.length} L${sn.fromLayer ?? i - 1} snippet${sn.sources.length === 1 ? '' : 's'}`);
+                if (sn.imported) parts.push('imported');
+                if (sn.legacy) parts.push(`older merge${sn.mergedCount ? ` of ${sn.mergedCount}` : ''}, can't be rebuilt`);
+                const rangeStr = parts.join(' · ');
+                const seedStr = (sn.promoted ? ' 🌱' : '')
+                    + (sn.stale ? ' ⚠️ lost turns, needs regenerating' : '')
+                    + (sn.sourcesChanged ? ' ⚠️ built from changed turns, regenerate to refresh' : '');
+                const canRedo = isLeaf(sn) || (isMerged(sn) && sn.sources.some(id => store.archive[id] && !store.archive[id].gone));
                 const redoBtn = canRedo
-                    ? `<button class="sc-snippet-redo menu_button fa-solid fa-rotate-right" title="Regenerate this snippet"></button>`
+                    ? `<button class="sc-snippet-redo menu_button fa-solid fa-rotate-right" title="${isMerged(sn) ? 'Regenerate from the snippets it was made from' : 'Regenerate from its chat messages'}"></button>`
                     : '';
 
                 html += `<div class="sc-snippet" data-layer="${i}" data-idx="${j}">
@@ -2639,78 +2908,33 @@ function updateSnippetBrowser() {
         const layerIdx = parseInt($(this).closest('.sc-snippet').data('layer'));
         const snippetIdx = parseInt($(this).closest('.sc-snippet').data('idx'));
         const store = getChatStore();
-        const layer = store.layers[layerIdx];
-        if (!layer || !layer[snippetIdx]) return;
-
-        const sn = layer[snippetIdx];
-
-        if (!sn.turnRange) {
-            toastr.warning(
-                'Only Layer 0 (turn summary) snippets can be regenerated. Promoted meta-summaries have no source turns.',
-                'Summaryception',
-                { timeOut: TUNING.toastLonger }
-            );
-            return;
-        }
+        const sn = store.layers[layerIdx]?.[snippetIdx];
+        if (!sn) return;
 
         if (isSummarizing) {
             toastr.warning('Already summarizing. Please wait.', 'Summaryception');
             return;
         }
 
-        const [rangeStart, rangeEnd] = sn.turnRange;
-        const { chat } = SillyTavern.getContext();
+        const span = spanOf(sn);
+        const what = span ? `turns ${span[0]}–${span[1]}` : 'this snippet';
+        const how = isMerged(sn)
+            ? `from the ${sn.sources.length} snippets it was made from${sn.sourcesChanged ? ' (changed ones underneath are rebuilt first)' : ''}`
+            : 'from its chat messages';
+        if (!confirm(`Regenerate the summary of ${what} ${how}?`)) return;
 
-        if (!confirm(`Regenerate summary for turns ${rangeStart}–${rangeEnd}?`)) return;
-
-        isSummarizing = true;
         const btn = $(this);
         btn.prop('disabled', true).removeClass('fa-rotate-right').addClass('fa-spinner fa-spin');
+        toastr.info(`Regenerating ${what}…`, 'Summaryception', { timeOut: TUNING.toastMedium, progressBar: true });
 
         try {
-            const storyTxt = buildPassageFromRange(chat, rangeStart, rangeEnd);
-
-            if (!storyTxt.trim()) {
-                toastr.error('Source turns are empty — cannot regenerate.', 'Summaryception');
-                return;
-            }
-
-            const contextParts = [];
-            for (let i = store.layers.length - 1; i >= 0; i--) {
-                const l = store.layers[i];
-                if (!l) continue;
-                for (let j = 0; j < l.length; j++) {
-                    if (i === layerIdx && j === snippetIdx) continue;
-                    contextParts.push(l[j].text);
-                }
-            }
-            const contextStr = contextParts.length > 0 ? contextParts.join(' ') : '(none yet)';
-
-            toastr.info(`Regenerating summary for turns ${rangeStart}–${rangeEnd}…`, 'Summaryception', {
-                timeOut: TUNING.toastMedium,
-                progressBar: true,
-            });
-
-            const newSummary = await callSummarizer(storyTxt, contextStr);
-
-            if (!newSummary) {
-                toastr.error('Regeneration failed — original snippet kept.', 'Summaryception');
-                return;
-            }
-
-            sn.text = newSummary;
-            sn.timestamp = Date.now();
-            sn.regenerated = true;
-            delete sn.stale;
-
+            const ok = await regenerateSnippet(store, sn, layerIdx);
             await saveChatStore();
             updateInjection();
             updateUI();
-
-            toastr.success(`Snippet regenerated for turns ${rangeStart}–${rangeEnd}`, 'Summaryception', { timeOut: TUNING.toastMedium });
-
+            if (ok) toastr.success(`Snippet regenerated (${what})`, 'Summaryception', { timeOut: TUNING.toastMedium });
+            else toastr.error('Regeneration failed — original snippet kept.', 'Summaryception');
         } finally {
-            isSummarizing = false;
             btn.prop('disabled', false).removeClass('fa-spinner fa-spin').addClass('fa-rotate-right');
         }
     });
@@ -2720,8 +2944,33 @@ function updateSnippetBrowser() {
         const layerIdx = parseInt($(this).closest('.sc-snippet').data('layer'));
         const snippetIdx = parseInt($(this).closest('.sc-snippet').data('idx'));
         const layer = store.layers[layerIdx];
+        const target = layer?.[snippetIdx];
+        if (target && isMerged(target) && layerIdx > 0) {
+            const available = target.sources.filter(id => store.archive[id] && !store.archive[id].gone).length;
+            const span = spanOf(target);
+            const choice = await showChoiceDialog('🧠 Summaryception — Delete Snippet',
+                `<p>This Layer ${layerIdx} snippet${span ? ` covers <strong>turns ${span[0]}–${span[1]}</strong> and` : ''} was made from <strong>${available} Layer ${layerIdx - 1} snippet${available === 1 ? '' : 's'}</strong>.</p>`, [
+                    { id: 'unmerge', icon: 'fa-arrow-turn-down', label: 'Delete and Put Back Its Sources',
+                        desc: `The ${available} snippet${available === 1 ? '' : 's'} it was made from return to Layer ${layerIdx - 1} and get merged again later. Nothing drops out of memory.` },
+                    { id: 'delete', icon: 'fa-trash', label: 'Delete Permanently',
+                        desc: 'Those turns drop out of memory. Clear Memory and re-summarize to get them back.' },
+                    { id: 'cancel', icon: 'fa-xmark', label: 'Cancel', desc: 'Keep it.' },
+                ]);
+            if (!choice) return;
+            if (choice === 'unmerge') {
+                const n = unmergeSnippet(store, layerIdx, snippetIdx);
+                await saveChatStore();
+                updateInjection();
+                updateUI();
+                toastr.info(`Snippet removed; ${n} source snippet${n === 1 ? '' : 's'} put back in Layer ${layerIdx - 1}.`, 'Summaryception');
+                return;
+            }
+        } else if (target?.legacy) {
+            if (!confirm('This snippet was merged before Summaryception kept track of sources, so it can\'t be taken apart or rebuilt. Its turns will drop out of memory. Delete it?')) return;
+        }
         if (layer) {
             const [sn] = layer.splice(snippetIdx, 1);
+            pruneArchive(store);
 
             // Deleting the newest turn snippet re-opens its turns, so the next
             // pass summarizes them again. Other deletions don't move progress
@@ -2996,6 +3245,7 @@ function bindUIEvents() {
 
         const store = getChatStore();
         store.layers.length = 0;
+        store.archive = {};
         store.summarizedUpTo = -1;
         store.ghostedIndices = [];
 
@@ -3654,6 +3904,6 @@ async function fetchProfilesFallback(selectElement, currentValue) {
         snapshotChat();
         updateInjection();
         updateUI();
-        console.log(LOG_PREFIX, 'v6.2.0 loaded. Connection Settings available');
+        console.log(LOG_PREFIX, 'v6.3.0 loaded. Connection Settings available');
     });
 })();
