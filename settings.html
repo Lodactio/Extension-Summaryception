@@ -262,9 +262,50 @@
                 </div>
                 <div class="inline-drawer-content">
 
-                    <h4 class="sc-section-title">Verbatim Turns</h4>
+                    <h4 class="sc-section-title">When to Summarize</h4>
 
                     <div class="sc-row">
+                        <label for="sc_trigger_mode">
+                            <span>Summarize When</span>
+                            <small class="sc-hint">
+                                <b>Every N turns</b>: a few turns at a time once you're past your verbatim turns.<br />
+                                <b>Cache Maximizer (keep turns)</b>: waits until SillyTavern would start dropping turns from the prompt, then summarizes down to your verbatim turns in one go. The prompt's start only changes then, so prompt caching keeps working between. Follows your Context Size and Response Length in SillyTavern.<br />
+                                <b>Cache Maximizer (keep tokens)</b>: the same, but summarizes down to a number of verbatim tokens.<br />
+                                <b>Token limits</b>: summarizes down to your verbatim tokens once unsummarized history grows past them by the allowed amount.
+                            </small>
+                        </label>
+                        <select id="sc_trigger_mode" class="text_pole">
+                            <option value="turns">Every N turns</option>
+                            <option value="contextFull">Cache Maximizer (keep turns)</option>
+                            <option value="contextFullTokens">Cache Maximizer (keep tokens)</option>
+                            <option value="tokens">Token limits</option>
+                        </select>
+                        <small id="sc_context_readout" class="sc-hint sc-context-readout"></small>
+                    </div>
+
+                    <div class="sc-row" id="sc_row_verbatim_tokens">
+                        <label for="sc_verbatim_tokens">
+                            <span>Verbatim Tokens to Keep</span>
+                            <small class="sc-hint">Recent history kept word-for-word after summarizing, in tokens (whole turns; at least one). Pinned messages don't count.</small>
+                        </label>
+                        <div class="sc-slider-row">
+                            <input type="range" id="sc_verbatim_tokens" min="500" max="64000" step="500" />
+                            <span id="sc_verbatim_tokens_val" class="sc-val">8,000</span>
+                        </div>
+                    </div>
+
+                    <div class="sc-row" id="sc_row_token_allowance">
+                        <label for="sc_token_allowance">
+                            <span>Allowed Growth Before Summarizing</span>
+                            <small class="sc-hint">How far unsummarized history may grow past your verbatim tokens before it's summarized back down. Bigger means fewer, larger summarizing runs.</small>
+                        </label>
+                        <div class="sc-slider-row">
+                            <input type="range" id="sc_token_allowance" min="500" max="32000" step="500" />
+                            <span id="sc_token_allowance_val" class="sc-val">4,000</span>
+                        </div>
+                    </div>
+
+                    <div class="sc-row" id="sc_row_verbatim_turns">
                         <label for="sc_verbatim_turns">
                             <span>Verbatim Assistant Turns to Keep</span>
                             <small class="sc-hint">Recent assistant turns sent word-for-word. Older ones are summarized.</small>
@@ -278,7 +319,7 @@
                     <div class="sc-row">
                         <label for="sc_turns_per_summary">
                             <span>Turns per Summary Batch</span>
-                            <small class="sc-hint">When limit is exceeded, this many oldest turns are summarized together into one snippet.</small>
+                            <small class="sc-hint">This many oldest turns are summarized together into one snippet (in every mode).</small>
                         </label>
                         <div class="sc-slider-row">
                             <input type="range" id="sc_turns_per_summary" min="1" max="20" step="1" />
