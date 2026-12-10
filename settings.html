@@ -247,7 +247,7 @@
                         <div class="sc-setting-row">
                             <label for="sc_request_timeout">
                                 <span>Request Timeout</span>
-                                <small>How long to wait for the summarizer before giving up and retrying. With OpenAI Compatible the wait restarts whenever the model sends anything, reasoning included, so only a stalled request (or a very long prompt read) times out. Other sources must finish within this time. Raise it for slow local models; Off waits indefinitely (Stop still works).</small>
+                                <small>How long to wait for the summarizer before giving up. Connection Profile and OpenAI Compatible then retry; Default and Ollama can't reliably cancel the request, so they skip that batch for now instead of queueing a duplicate. With OpenAI Compatible the wait restarts whenever the model sends anything, reasoning included, so only a stalled request (or a very long prompt read) times out. Other sources must finish within this time. Raise it for slow local models; Off waits indefinitely (Stop still works).</small>
                             </label>
                             <div class="sc-slider-row">
                                 <input type="range" id="sc_request_timeout" min="0" max="1800" step="30" />
@@ -505,10 +505,11 @@
                     <div class="sc-row">
                         <label for="sc_prompt_preset">
                             <span>Prompt Preset</span>
-                            <small class="sc-hint">Fills the User Prompt below. Editing it switches the preset to Custom.</small>
+                            <small class="sc-hint">Fills the User Prompt below. Editing it switches the preset to Custom, and a prompt that matches no preset always shows as Custom.</small>
                         </label>
                         <select id="sc_prompt_preset" class="text_pole">
-                            <option value="narrative">Narrative State (Default)</option>
+                            <option value="factextractor">Narrative Fact Extractor (Default)</option>
+                            <option value="narrative">Narrative State</option>
                             <option value="gamestate">Game State</option>
                             <option value="custom">Custom</option>
                         </select>
