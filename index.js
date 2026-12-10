@@ -1,9 +1,12 @@
 /**
- * Summaryception v6.5.1 — Layered Recursive Summarization for SillyTavern
+ * Summaryception v6.5.2 — Layered Recursive Summarization for SillyTavern
  *
  * NON-DESTRUCTIVE: Uses SillyTavern's native /hide and /unhide commands
  * to exclude summarized messages from LLM context while keeping them
  * fully visible and readable in the chat UI.
+ *
+ * Tunable values are in TUNING; per-chat memory lives in chat metadata
+ * (see getChatStore and the Snippet Lineage section).
  *
  * AGPL-3.0
  */
@@ -4163,8 +4166,8 @@ function bindUIEvents() {
     $(document).on('click', '#sc_reset_defaults', function () {
         if (!confirm(
             'Reset settings to defaults?\n\n' +
-            'This will reset sliders, prompts, injection placement and template, and strip patterns.\n' +
-            'It will NOT clear your summary memory or connection settings.'
+            'This will reset pacing, prompts (including merge prompts by layer, speaker names and regex), injection placement and template, strip patterns, response length, request timeout and debug logging.\n' +
+            'It will NOT clear your summary memory, saved custom prompts or connection settings.'
         )) return;
 
         const s = getSettings();
@@ -4174,6 +4177,7 @@ function bindUIEvents() {
         s.triggerMode = defaultSettings.triggerMode;
         s.verbatimTokens = defaultSettings.verbatimTokens;
         s.tokenAllowance = defaultSettings.tokenAllowance;
+        s.summarizeDelaySeconds = defaultSettings.summarizeDelaySeconds;
         s.turnsPerSummary = defaultSettings.turnsPerSummary;
         s.snippetsPerLayer = defaultSettings.snippetsPerLayer;
         s.snippetsPerPromotion = defaultSettings.snippetsPerPromotion;
@@ -4183,6 +4187,9 @@ function bindUIEvents() {
         s.summarizerSystemPrompt = defaultSettings.summarizerSystemPrompt;
         s.summarizerUserPrompt = defaultSettings.summarizerUserPrompt;
         s.promptPreset = defaultSettings.promptPreset;
+        s.layerPrompts = {};
+        s.useSpeakerNames = defaultSettings.useSpeakerNames;
+        s.applyRegexToPassage = defaultSettings.applyRegexToPassage;
         s.injectionTemplate = defaultSettings.injectionTemplate;
 
         // Reset injection placement
@@ -4534,6 +4541,6 @@ async function fetchProfilesFallback(selectElement, currentValue) {
         snapshotChat();
         updateInjection();
         updateUI();
-        console.log(LOG_PREFIX, 'v6.5.1 loaded. Connection Settings available');
+        console.log(LOG_PREFIX, 'v6.5.2 loaded. Connection Settings available');
     });
 })();

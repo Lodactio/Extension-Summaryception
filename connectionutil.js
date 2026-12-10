@@ -4,12 +4,15 @@
  * Routes summarization requests through one of four backends:
  *   - default:  SillyTavern's generateRaw() (active connection)
  *   - profile:  ST Connection Profile via ConnectionManagerRequestService
- *   - ollama:   Ollama instance (via ST CORS proxy to avoid browser CORS issues)
- *   - openai:   OpenAI-compatible endpoint (via ST CORS proxy, streaming supported)
+ *   - ollama:   Ollama instance (not streamed)
+ *   - openai:   OpenAI-compatible endpoint (streamed)
  *
- * CORS Note: Ollama and OpenAI modes route through ST's /cors/ proxy endpoint
- * to avoid browser CORS restrictions. Requires enableCorsProxy: true in config.yaml
- * OR the target server must have permissive CORS headers.
+ * CORS Note: Ollama and OpenAI modes go through ST's /proxy/ endpoint
+ * (enableCorsProxy: true in config.yaml) and fall back to a direct request,
+ * which needs the target server to allow browser requests (CORS).
+ *
+ * Requests accept an AbortSignal (except default: generateRaw can't be
+ * cancelled); the caller applies the Request Timeout (index.js).
  *
  * AGPL-3.0
  */
@@ -26,6 +29,7 @@ const LLM_DEFAULTS = Object.freeze({
     openaiTemperature:    0.8,    // Slightly creative for narrative flow
     testMaxTokens:        100,    // Small ceiling for the "Test Connection" probe
     testPreviewLength:    100,    // Characters of response shown in test result toast
+    logPreviewLength:     500,    // Characters of an unexpected response logged to the console
     profileMaxTokens:     4096,   // Connection Profile response limit when Summarizer Response Length is 0.
                                   // Requests are not streamed, and some providers reject non-streamed
                                   // requests with max_tokens > 4096 (see issue #6).
@@ -297,7 +301,7 @@ async function sendViaProfile(profileId, systemPrompt, userPrompt, responseLengt
         const raw = await service.sendRequest(profileId, messages, maxTokens, signal ? { signal } : undefined);
 
         // Debug: log what we actually got back
-        console.log('[Summaryception][Connection] Profile sendRequest returned:', typeof raw, raw);
+        console.log(MODULE_NAME, 'Profile sendRequest returned:', typeof raw, raw);
 
         // Handle various possible return types
         let result;
@@ -313,7 +317,7 @@ async function sendViaProfile(profileId, systemPrompt, userPrompt, responseLengt
             result = typeof raw.data === 'string' ? raw.data : JSON.stringify(raw.data);
         } else if (raw && typeof raw === 'object') {
             const str = JSON.stringify(raw);
-            console.warn('[Summaryception][Connection] Unexpected return type from sendRequest:', str.substring(0, 500));
+            console.warn(MODULE_NAME, 'Unexpected return type from sendRequest:', str.substring(0, LLM_DEFAULTS.logPreviewLength));
             throw new ConnectionError(
                 `Connection Profile returned unexpected type: ${typeof raw}. ` +
                 `Preview: ${str.substring(0, 200)}. ` +
