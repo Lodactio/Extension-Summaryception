@@ -505,10 +505,11 @@
                     <div class="sc-row">
                         <label for="sc_prompt_preset">
                             <span>Prompt Preset</span>
-                            <small class="sc-hint">Fills the User Prompt below. Editing it switches the preset to Custom.</small>
+                            <small class="sc-hint">Fills the User Prompt below. Editing it switches the preset to Custom, and a prompt that matches no preset always shows as Custom.</small>
                         </label>
                         <select id="sc_prompt_preset" class="text_pole">
-                            <option value="narrative">Narrative State (Default)</option>
+                            <option value="factextractor">Narrative Fact Extractor (Default)</option>
+                            <option value="narrative">Narrative State</option>
                             <option value="gamestate">Game State</option>
                             <option value="custom">Custom</option>
                         </select>

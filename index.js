@@ -1,5 +1,5 @@
 /**
- * Summaryception v6.6.0 — Layered Recursive Summarization for SillyTavern
+ * Summaryception v6.6.1 — Layered Recursive Summarization for SillyTavern
  *
  * NON-DESTRUCTIVE: Uses SillyTavern's native /hide and /unhide commands
  * to exclude summarized messages from LLM context while keeping them
@@ -131,23 +131,8 @@ const RETRY_CONFIG = Object.freeze({
 
 // ─── Default Settings ────────────────────────────────────────────────
 
-const defaultSettings = Object.freeze({
-    enabled: true,
-    verbatimTurns: 10,
-    triggerMode: TRIGGER.CONTEXT_FULL,   // see TRIGGER (#25); installs from before 6.6 keep TRIGGER.TURNS
-    verbatimTokens: 8000,    // token modes: verbatim history to keep after summarizing
-    tokenAllowance: 4000,    // 'tokens' mode: growth allowed past verbatimTokens before summarizing
-    turnsPerSummary: 3,
-    snippetsPerLayer: 20,
-    snippetsPerPromotion: 3,
-    maxLayers: 5,
-    injectionTemplate: '\n\n<auto_injected_historical_context>\n[system guidance: this is a historical summary of messages that occurred prior to the oldest assistant message currently in context for this chat]\n{{summary}}\n</auto_injected_historical_context>\n\n',
-
-    summarizerSystemPrompt:
-        'Role: precise narrative-state tracker. Output only the summary line — no preamble, no commentary, no markdown.',
-
-    summarizerUserPrompt:
-        `<player_name>
+/** The default summarizer user prompt: the Narrative Fact Extractor preset. */
+const NARRATIVE_FACT_EXTRACTOR_PROMPT = `<player_name>
 {{player_name}}
 </player_name>
 
@@ -165,9 +150,26 @@ Focus on: character interactions, dialogue tone, and relationship dynamics; emot
 
 Exclude anything insubstantial, fluff, atmospheric details, or events already covered in Prior Context.
 
-Write in short phrases, no more than 20; output must be a single line:`,
+Write in short phrases, no more than 20; output must be a single line:`;
 
-    promptPreset: 'narrative',  // 'narrative' | 'gamestate' | 'custom'
+const defaultSettings = Object.freeze({
+    enabled: true,
+    verbatimTurns: 10,
+    triggerMode: TRIGGER.CONTEXT_FULL,   // see TRIGGER (#25); installs from before 6.6 keep TRIGGER.TURNS
+    verbatimTokens: 8000,    // token modes: verbatim history to keep after summarizing
+    tokenAllowance: 4000,    // 'tokens' mode: growth allowed past verbatimTokens before summarizing
+    turnsPerSummary: 3,
+    snippetsPerLayer: 20,
+    snippetsPerPromotion: 3,
+    maxLayers: 5,
+    injectionTemplate: '\n\n<auto_injected_historical_context>\n[system guidance: this is a historical summary of messages that occurred prior to the oldest assistant message currently in context for this chat]\n{{summary}}\n</auto_injected_historical_context>\n\n',
+
+    summarizerSystemPrompt:
+        'Role: precise narrative-state tracker. Output only the summary line — no preamble, no commentary, no markdown.',
+
+    summarizerUserPrompt: NARRATIVE_FACT_EXTRACTOR_PROMPT,
+
+    promptPreset: 'factextractor',  // a PROMPT_PRESETS key ('factextractor' | 'narrative' | 'gamestate') or 'custom'
     savedCustomPrompts: {},        // { name: promptText } — named custom prompt slots
     lastCustomPrompt: '',          // Auto-saved when switching away from custom
     pauseSummarization: false,  // true = stop processing, keep injecting
@@ -217,6 +219,8 @@ Write in short phrases, no more than 20; output must be a single line:`,
 // ─── Prompt Presets ──────────────────────────────────────────────────
 
 const PROMPT_PRESETS = {
+    factextractor: NARRATIVE_FACT_EXTRACTOR_PROMPT,
+
     narrative: `<player_name>
 {{player_name}}
 </player_name>
@@ -262,7 +266,19 @@ Write in short phrases, no more than 20; output must be a single line:`,
     custom: null, // Uses whatever is in the textarea
 };
 
-const DEFAULT_PROMPT_PRESET = 'narrative';
+/**
+ * The preset the dropdown should show for a user prompt: the saved one while
+ * the text still matches it, else a preset with the same text, else 'custom'.
+ * Settings from before the presets existed, or saved while the default prompt
+ * was mislabelled as Narrative State, end up on the right entry this way.
+ */
+function presetForPrompt(text, saved) {
+    const t = (text || '').trim();
+    if (saved === 'custom') return 'custom';
+    if (PROMPT_PRESETS[saved] && PROMPT_PRESETS[saved].trim() === t) return saved;
+    const match = Object.keys(PROMPT_PRESETS).find(k => PROMPT_PRESETS[k] && PROMPT_PRESETS[k].trim() === t);
+    return match || 'custom';
+}
 
 // ─── Helpers ─────────────────────────────────────────────────────────
 
@@ -3239,19 +3255,17 @@ function updateUI() {
         $('#sc_injection_template').val(s.injectionTemplate);
         $('#sc_summarizer_system_prompt').val(s.summarizerSystemPrompt);
         $('#sc_summarizer_user_prompt').val(s.summarizerUserPrompt);
-        // ── Prompt preset migration & sync ──
-        if (!s.promptPreset) {
-            const currentPrompt = (s.summarizerUserPrompt || '').trim();
-            const gameStatePrompt = PROMPT_PRESETS.gamestate.trim();
-
-            if (!currentPrompt || currentPrompt === gameStatePrompt) {
-                s.promptPreset = 'narrative';
-                s.summarizerUserPrompt = PROMPT_PRESETS.narrative;
-                saveSettings();
-            } else {
-                s.promptPreset = 'custom';
-                saveSettings();
-            }
+        // ── Prompt preset sync: the dropdown shows Custom unless the text is a preset ──
+        if (!(s.summarizerUserPrompt || '').trim()) {
+            s.summarizerUserPrompt = defaultSettings.summarizerUserPrompt;
+            $('#sc_summarizer_user_prompt').val(s.summarizerUserPrompt);
+        }
+        const shownPreset = presetForPrompt(s.summarizerUserPrompt, s.promptPreset);
+        if (shownPreset !== s.promptPreset) {
+            log(`Prompt preset: showing ${shownPreset} (saved as ${s.promptPreset}, text didn't match)`);
+            s.promptPreset = shownPreset;
+            if (shownPreset === 'custom') s.lastCustomPrompt = s.summarizerUserPrompt;
+            saveSettings();
         }
 
         $('#sc_prompt_preset').val(s.promptPreset);
@@ -4025,7 +4039,7 @@ function bindUIEvents() {
 
         if (s.promptPreset !== 'custom') {
             const presetText = PROMPT_PRESETS[s.promptPreset];
-            if (currentText !== presetText) {
+            if ((currentText || '').trim() !== (presetText || '').trim()) {
                 s.promptPreset = 'custom';
                 s.lastCustomPrompt = currentText;
                 $('#sc_prompt_preset').val('custom');
@@ -4549,6 +4563,6 @@ async function fetchProfilesFallback(selectElement, currentValue) {
         snapshotChat();
         updateInjection();
         updateUI();
-        console.log(LOG_PREFIX, 'v6.6.0 loaded. Connection Settings available');
+        console.log(LOG_PREFIX, 'v6.6.1 loaded. Connection Settings available');
     });
 })();

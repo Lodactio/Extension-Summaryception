@@ -292,11 +292,12 @@ In every position, a summary update re-processes the whole chat history, because
 
 | Preset | Best For | Focus |
 |---|---|---|
-| **Narrative State** (default) | Character RP, drama, thrillers, romance | Interactions, emotions, relationships, atmosphere, subtext |
+| **Narrative Fact Extractor** (default) | Most chats | Interactions, dialogue tone, relationships, motivations, names, places, time, plot threads |
+| **Narrative State** | Character RP, drama, thrillers, romance | Interactions, emotions, relationships, atmosphere, subtext |
 | **Game State** | Roguelites, strategy, mechanical games | Plot points, quests, locations, interactables, state changes |
 | **Custom** | Your own prompt | Whatever you write |
 
-The preset sets the summarizer **user prompt**. Select one from the dropdown in Prompts, or edit the prompt directly — it auto-switches to Custom. Custom prompts can be saved under a name, reloaded, deleted, and exported or imported as `.txt` files.
+The preset sets the summarizer **user prompt**. Select one from the dropdown in Prompts, or edit the prompt directly — it auto-switches to Custom. The dropdown shows Custom whenever the prompt text doesn't match a preset, so it always tells you what's actually being sent. Custom prompts can be saved under a name, reloaded, deleted, and exported or imported as `.txt` files.
 
 Plus fully customizable:
 - 📝 Summarizer system prompt
