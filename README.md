@@ -156,7 +156,7 @@ This is the core innovation. The summarizer prompt receives:
 |---|---|
 | `{{player_name}}` | Your active persona name |
 | `{{context_str}}` | **Everything already recorded** — for new turns, all existing snippets (deepest layer first); for a promotion, the destination layer and every deeper layer |
-| `{{story_txt}}` | The new passage to summarize. Each line starts with the speaker's name (e.g. `Seraphina:`), or `Player:` / `Assistant:` if **Label speakers by name** is off (Prompts section; on for new installs, off for installs updated from before 5.6) |
+| `{{story_txt}}` | The new passage to summarize. Each line starts with the speaker's name (e.g. `Seraphina:`), or `Player:` / `Assistant:` if **Label speakers by name** is off (Prompts section; on for new installs, off for installs updated from before 5.6). Regex extension scripts marked **Alter Outgoing Prompt** are applied to each message first, as in the main prompt; turn off **Apply regex scripts to summarizer input** to send the raw text |
 
 The instruction: *"Summarize only necessary elements to coherently continue the Prior Context. Exclude anything already covered."*
 
@@ -289,6 +289,7 @@ Summaryception can use different backends for summarization, independent of your
 
 - **Layer Stats** — Always-visible overview of snippet counts per layer and ghosted message count
 - **Injection Preview** — See exactly what gets sent to the LLM
+- **Next Turn Summary Input** — The turns the next Layer 0 summary will be fed (`{{story_txt}}`), after regex scripts, with which turns they are, whether they're due yet, and how many messages your regex changed
 - **Snippet Browser** — Browse, edit, regenerate, and delete individual snippets across all layers (🌱 marks a seed snippet)
 - **Export/Import** — Save the current chat's memory as JSON. Importing into the same chat restores it. Importing into a different chat (e.g. continuing a story in a fresh chat) offers to carry the snippets over as earlier history: they keep their layers, and the new chat's own messages stay visible and are summarized normally. Importing again replaces previously imported snippets instead of duplicating them; the Snippet Browser labels them *imported*
 - **Force Summarize** — Summarize every turn past the verbatim limit now, even while paused
