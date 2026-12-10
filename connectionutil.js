@@ -108,6 +108,7 @@ async function fetchWithProxyFallback(targetUrl, init = {}) {
         proxyDisabled = true;
         proxyProblem = 'the CORS proxy is disabled (enableCorsProxy: false in config.yaml)';
     } catch (proxyError) {
+        if (proxyError?.name === 'AbortError') throw proxyError;
         proxyProblem = proxyError.message;
     }
 
@@ -116,6 +117,7 @@ async function fetchWithProxyFallback(targetUrl, init = {}) {
     try {
         return await fetch(targetUrl, init);
     } catch (directError) {
+        if (directError?.name === 'AbortError') throw directError;
         throw new ProxyFallbackError(
             `Proxy: ${proxyProblem}. Direct request: ${directError.message}`,
             { proxyDisabled },
@@ -148,16 +150,21 @@ function getProxyHeaders() {
  * @returns {Promise<string>} - The generated response text
  * @throws {ConnectionError|Error} - If the request fails
  */
-export async function sendSummarizerRequest(settings, systemPrompt, userPrompt) {
+/**
+ * @param {object} [opts]
+ * @param {AbortSignal} [opts.signal] - cancels the request where the source allows it (not Default)
+ * @param {() => void} [opts.onActivity] - called whenever streamed data arrives (OpenAI Compatible)
+ */
+export async function sendSummarizerRequest(settings, systemPrompt, userPrompt, { signal, onActivity } = {}) {
     const source = settings.connectionSource || 'default';
 
     switch (source) {
         case 'profile':
-            return await sendViaProfile(settings.connectionProfileId, systemPrompt, userPrompt, settings.summarizerResponseLength);
+            return await sendViaProfile(settings.connectionProfileId, systemPrompt, userPrompt, settings.summarizerResponseLength, signal);
         case 'ollama':
-            return await sendViaOllama(settings.ollamaUrl, settings.ollamaModel, systemPrompt, userPrompt);
+            return await sendViaOllama(settings.ollamaUrl, settings.ollamaModel, systemPrompt, userPrompt, signal);
         case 'openai':
-            return await sendViaOpenAI(settings.openaiUrl, settings.openaiKey, settings.openaiModel, systemPrompt, userPrompt, settings.openaiMaxTokens);
+            return await sendViaOpenAI(settings.openaiUrl, settings.openaiKey, settings.openaiModel, systemPrompt, userPrompt, settings.openaiMaxTokens, signal, onActivity);
         case 'default':
         default:
             return await sendViaDefault(systemPrompt, userPrompt, settings.summarizerResponseLength);
@@ -235,7 +242,7 @@ async function sendViaDefault(systemPrompt, userPrompt, responseLength) {
  * the second argument causes the entire object to be stuffed into the message
  * content field, resulting in "Invalid input" / validation errors from the API.
  */
-async function sendViaProfile(profileId, systemPrompt, userPrompt, responseLength = 0) {
+async function sendViaProfile(profileId, systemPrompt, userPrompt, responseLength = 0, signal = null) {
     if (!profileId) {
         throw new ConnectionError(
             'No Connection Profile selected. Please select one in Summaryception settings.',
@@ -278,7 +285,8 @@ async function sendViaProfile(profileId, systemPrompt, userPrompt, responseLengt
         const requested = parseInt(responseLength, 10);
         const maxTokens = Number.isFinite(requested) && requested > 0 ? requested : LLM_DEFAULTS.profileMaxTokens;
 
-        const raw = await service.sendRequest(profileId, messages, maxTokens);
+        // Only the signal is set; ST merges it with its default request params.
+        const raw = await service.sendRequest(profileId, messages, maxTokens, signal ? { signal } : undefined);
 
         // Debug: log what we actually got back
         console.log('[Summaryception][Connection] Profile sendRequest returned:', typeof raw, raw);
@@ -356,7 +364,7 @@ async function sendViaProfile(profileId, systemPrompt, userPrompt, responseLengt
  * Send a request to a local Ollama instance using /api/chat.
  * Routes through ST's CORS proxy to avoid browser CORS restrictions.
  */
-async function sendViaOllama(url, model, systemPrompt, userPrompt) {
+async function sendViaOllama(url, model, systemPrompt, userPrompt, signal = null) {
     if (!url) {
         throw new ConnectionError(
             'Ollama URL is not configured. Please set it in Summaryception settings.',
@@ -378,6 +386,7 @@ async function sendViaOllama(url, model, systemPrompt, userPrompt) {
         response = await fetchWithProxyFallback(targetUrl, {
             method: 'POST',
             headers: { 'Content-Type': 'application/json' },
+            signal: signal || undefined,
             body: JSON.stringify({
                 model: model,
                 messages: [
@@ -389,6 +398,7 @@ async function sendViaOllama(url, model, systemPrompt, userPrompt) {
             }),
         });
     } catch (error) {
+        if (error?.name === 'AbortError') throw error;
         throw new ConnectionError(
             `Failed to connect to Ollama at ${baseUrl}. ` +
             `Set enableCorsProxy: true in config.yaml, or OLLAMA_ORIGINS=* on your Ollama instance. ${error.message}`,
@@ -466,7 +476,7 @@ export async function fetchOllamaModels(url) {
  * Routes through ST's CORS proxy for local endpoints.
  * Cloud endpoints skip the proxy since they have CORS headers.
  */
-async function sendViaOpenAI(url, apiKey, model, systemPrompt, userPrompt, maxTokens) {
+async function sendViaOpenAI(url, apiKey, model, systemPrompt, userPrompt, maxTokens, signal = null, onActivity = null) {
     if (!url) {
         throw new ConnectionError(
             'OpenAI Compatible URL is not configured. Please set it in Summaryception settings.',
@@ -529,8 +539,10 @@ async function sendViaOpenAI(url, apiKey, model, systemPrompt, userPrompt, maxTo
             method: 'POST',
             headers: headers,
             body: body,
+            signal: signal || undefined,
         });
     } catch (error) {
+        if (error?.name === 'AbortError') throw error;
         throw new ConnectionError(
             `Failed to connect to ${baseUrl}. ` +
             `Set enableCorsProxy: true in config.yaml, unless the endpoint allows browser requests (CORS). ${error.message}`,
@@ -569,6 +581,7 @@ async function sendViaOpenAI(url, apiKey, model, systemPrompt, userPrompt, maxTo
         while (true) {
             const { done, value } = await reader.read();
             if (done) break;
+            onActivity?.();   // any chunk, reasoning included, shows the model is still working
 
             buffer += decoder.decode(value, { stream: true });
 

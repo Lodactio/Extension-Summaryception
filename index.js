@@ -1,5 +1,5 @@
 /**
- * Summaryception v6.5.0 — Layered Recursive Summarization for SillyTavern
+ * Summaryception v6.5.1 — Layered Recursive Summarization for SillyTavern
  *
  * NON-DESTRUCTIVE: Uses SillyTavern's native /hide and /unhide commands
  * to exclude summarized messages from LLM context while keeping them
@@ -47,7 +47,7 @@ const TUNING = Object.freeze({
     retryMaxDelay:            60_000,   // ms — ceiling for exponential back-off
     retryBackoffMultiplier:   2,        // exponential growth factor
     retryableStatuses:        [429, 500, 502, 503, 504],
-    llmRequestTimeout:        120_000,  // ms — per-request hard timeout
+    llmRequestTimeout:        120_000,  // ms — default for Request Timeout (settings.requestTimeoutSeconds)
     consecutiveFailureLimit:  3,        // catchup aborts after this many failures in a row
 
     // ── Backlog / Catchup ──────────────────────────────────────────
@@ -169,6 +169,7 @@ Write in short phrases, no more than 20; output must be a single line:`,
 
     // ─── Connection Settings ─────────────────────────────────────
     connectionSource: 'default',          // 'default' | 'profile' | 'ollama' | 'openai'
+    requestTimeoutSeconds: 120,           // 0 = no limit; OpenAI Compatible: seconds without any streamed data (#50)
     summarizerResponseLength: 0,          // 0 = use preset default; set lower if you get "max_tokens > 4096 must have stream=true" errors
     connectionProfileId: '',              // ID of selected ST Connection Profile
     ollamaUrl: 'http://localhost:11434',
@@ -254,6 +255,7 @@ function parseRetryAfter(error) {
 
 function isRetryableError(error) {
     if (error?.name === 'AbortError') return false;
+    if (error?.name === 'SummarizerTimeout') return !!error.retryable;
 
     // ConnectionError from connectionutil.js carries an explicit retryable flag.
     if (error?.name === 'ConnectionError' && typeof error.retryable === 'boolean') {
@@ -1773,7 +1775,11 @@ async function finishDeletionRepair() {
     }
 }
 
+// Bumped by Stop, so loops that run several batches (catch-up, bursts) end too.
+let stopCount = 0;
+
 function abortSummarization() {
+    stopCount++;
     if (currentAbortController) {
         currentAbortController.abort();
         log('Abort signal sent.');
@@ -1787,6 +1793,75 @@ function abortSummarization() {
 function layerPromptFor(layer) {
     const t = getSettings().layerPrompts?.[layer];
     return typeof t === 'string' && t.trim() ? t : '';
+}
+
+/** Why the last summarizer call failed (null after a success), for loops that decide whether to go on. */
+let lastSummarizerFailure = null;
+
+class SummarizerTimeout extends Error {
+    constructor(message, retryable) {
+        super(message);
+        this.name = 'SummarizerTimeout';
+        this.retryable = retryable;
+    }
+}
+
+/**
+ * One summarizer request with the Request Timeout applied (#50). The request
+ * is cancelled when it times out or the user presses Stop, so a slow local
+ * server isn't left working on an answer nobody will read. For OpenAI
+ * Compatible (streamed) the timer restarts whenever data arrives, reasoning
+ * included; other sources get a limit on total time. Default (generateRaw)
+ * can't be cancelled, so its timeouts aren't retried: a retry would queue
+ * behind the request still running.
+ */
+async function requestWithTimeout(s, systemPrompt, prompt, userSignal) {
+    const source = s.connectionSource || 'default';
+    const seconds = Number.isFinite(Number(s.requestTimeoutSeconds)) ? Number(s.requestTimeoutSeconds) : TUNING.llmRequestTimeout / 1000;
+    const limitMs = Math.max(0, seconds) * 1000;
+    const streamed = source === 'openai';
+    const cancellable = source !== 'default';
+    // Ollama isn't streamed, so through SillyTavern's proxy a cancel can't reach it
+    // until it has finished; like Default, a retry would queue behind it.
+    const retryable = cancellable && source !== 'ollama';
+    const attempt = new AbortController();
+    let timer = null;
+    let onUserAbort = null;
+    let restart = null;
+
+    const timeout = new Promise((_, reject) => {
+        const fire = () => {
+            const how = streamed ? `sent nothing for ${formatDelay(seconds)}` : `didn't finish within ${formatDelay(seconds)}`;
+            reject(new SummarizerTimeout(
+                `The summarizer ${how}${retryable ? '' : ' (the request may still be running on the server, so it isn\'t retried)'}. If your model is slow, raise Request Timeout in Summarizer Connection.`,
+                retryable,
+            ));
+            attempt.abort();
+        };
+        const arm = () => {
+            if (!limitMs) return;
+            clearTimeout(timer);
+            timer = setTimeout(fire, limitMs);
+        };
+        arm();
+        restart = arm;
+        onUserAbort = () => { clearTimeout(timer); attempt.abort(); reject(new Error('Aborted by user')); };
+        if (userSignal.aborted) onUserAbort();
+        else userSignal.addEventListener('abort', onUserAbort, { once: true });
+    });
+
+    try {
+        return await Promise.race([
+            sendSummarizerRequest(s, systemPrompt, prompt, {
+                signal: cancellable ? attempt.signal : undefined,
+                onActivity: streamed ? () => restart?.() : undefined,
+            }),
+            timeout,
+        ]);
+    } finally {
+        clearTimeout(timer);
+        if (onUserAbort) userSignal.removeEventListener('abort', onUserAbort);
+    }
 }
 
 /**
@@ -1845,16 +1920,7 @@ async function callSummarizer(storyTxt, contextStr, promptOverride = '') {
                     promptLength: prompt.length,
                 });
 
-                const result = await Promise.race([
-                    sendSummarizerRequest(s, s.summarizerSystemPrompt, prompt),
-                    new Promise((_, reject) => {
-                        const timer = setTimeout(() => reject(new Error('Request timed out after 120s')), TUNING.llmRequestTimeout);
-                        signal.addEventListener('abort', () => {
-                            clearTimeout(timer);
-                            reject(new Error('Aborted by user'));
-                        });
-                    }),
-                ]);
+                const result = await requestWithTimeout(s, s.summarizerSystemPrompt, prompt, signal);
 
                 trace('  sendSummarizerRequest returned:', result?.substring?.(0, 50));
 
@@ -1867,6 +1933,7 @@ async function callSummarizer(storyTxt, contextStr, promptOverride = '') {
                 }
 
                 log('Result:', trimmed);
+                lastSummarizerFailure = null;
                 trace('<<< EXITING callSummarizer WITH SUCCESS');
                 return trimmed;
 
@@ -1908,7 +1975,7 @@ async function callSummarizer(storyTxt, contextStr, promptOverride = '') {
                 }
 
                 const delaySec = (delay / 1000).toFixed(1);
-                const status = err?.status || err?.response?.status || '?';
+                const status = err?.name === 'SummarizerTimeout' ? 'timed out' : (err?.status || err?.response?.status || '?');
 
                 console.warn(LOG_PREFIX, `Attempt ${attempt + 1} failed (${status}). Retrying in ${delaySec}s...`, err.message || err);
 
@@ -1928,14 +1995,16 @@ async function callSummarizer(storyTxt, contextStr, promptOverride = '') {
             }
         }
 
+        lastSummarizerFailure = lastError;
         const status = lastError?.status || lastError?.response?.status || '';
         const retriesUsed = Math.max(0, attemptsMade - 1);
         const failedHow = retriesUsed > 0
             ? `after ${retriesUsed} ${retriesUsed === 1 ? 'retry' : 'retries'}`
             : `(not retryable${lastError?.message ? `: ${lastError.message}` : ''})`;
         console.error(LOG_PREFIX, `Summarization failed ${failedHow}:`, lastError);
+        const timedOut = lastError?.name === 'SummarizerTimeout' ? ` ${lastError.message}` : '';
         toastr.error(
-            `Summarization failed ${failedHow}${status ? ` (${status})` : ''}. Batch skipped — will retry on next trigger.`,
+            `Summarization failed ${lastError?.name === 'SummarizerTimeout' && retriesUsed === 0 ? '(timed out)' : failedHow}${status ? ` (${status})` : ''}. Batch skipped — will retry on next trigger.${timedOut}`,
             'Summaryception',
             { timeOut: TUNING.toastError }
         );
@@ -2180,7 +2249,9 @@ async function drainTo(keep) {
     if (total <= 0) { drainTarget = null; return; }
     const why = effectiveTriggerMode() === 'tokens' ? 'Unsummarized history passed your limit' : 'Context nearly full';
     routineToast('info', `${why} — summarizing ${total} turn${total === 1 ? '' : 's'}…`, 'Summaryception', { timeOut: TUNING.toastLong, progressBar: true });
+    const stopAtStart = stopCount;
     while (visible.length > keep) {
+        if (stopCount !== stopAtStart) { drainTarget = null; return; }
         if (isGenerationBusy()) { log('Generation started; pausing until the next reply.'); return; }
         const ok = await summarizeOneBatch(visible, { silent: true, maxTurns: visible.length - keep });
         if (!ok) return;
@@ -2576,8 +2647,10 @@ async function runCatchup(visibleTurns, overflow, keep = getSettings().verbatimT
     try {
         let consecutiveFailures = 0;
 
+        const stopAtStart = stopCount;
         while (!cancelled) {
             trace(`  Loop iteration - completed: ${completed}, failed: ${failed}`);
+            if (stopCount !== stopAtStart) { cancelled = true; break; }
 
             const { chat } = SillyTavern.getContext();
             const allAssistantTurns = getAssistantTurns(chat);
@@ -2604,6 +2677,12 @@ async function runCatchup(visibleTurns, overflow, keep = getSettings().verbatimT
                 trace('  >>> summarizeOneBatchFromTurns returned FAILURE');
                 failed++;
                 consecutiveFailures++;
+
+                // A timed-out Default/Ollama request may still be running; another batch would queue behind it.
+                if (lastSummarizerFailure?.name === 'SummarizerTimeout' && !lastSummarizerFailure.retryable) {
+                    trace('  Uncancellable timeout, stopping catch-up');
+                    break;
+                }
 
                 if (consecutiveFailures >= TUNING.consecutiveFailureLimit) {
                     toastr.error(
@@ -3145,6 +3224,8 @@ function updateUI() {
         updateTraceAvailability();
         $('#sc_strip_patterns').val((s.stripPatterns || []).join('\n'));
         $('#sc_summarizer_response_length').val(s.summarizerResponseLength || 0);
+        $('#sc_request_timeout').val(s.requestTimeoutSeconds ?? 120);
+        $('#sc_request_timeout_val').text(formatDelay(s.requestTimeoutSeconds ?? 120));
 
         let ghostedCount = 0;
         try {
@@ -3574,6 +3655,13 @@ function bindUIEvents() {
         { id: '#sc_snippets_per_promotion', key: 'snippetsPerPromotion', display: '#sc_snippets_per_promotion_val' },
         { id: '#sc_max_layers', key: 'maxLayers', display: '#sc_max_layers_val' },
     ];
+
+    $(document).on('input', '#sc_request_timeout', function () {
+        const val = parseInt($(this).val(), 10) || 0;
+        getSettings().requestTimeoutSeconds = val;
+        $('#sc_request_timeout_val').text(formatDelay(val));
+        saveSettings();
+    });
 
     $(document).on('input', '#sc_summarize_delay', function () {
         const val = parseInt($(this).val(), 10) || 0;
@@ -4075,6 +4163,7 @@ function bindUIEvents() {
 
         s.stripPatterns = [...defaultSettings.stripPatterns];
         s.summarizerResponseLength = defaultSettings.summarizerResponseLength;
+        s.requestTimeoutSeconds = defaultSettings.requestTimeoutSeconds;
 
         // Reset debug
         s.debugMode = defaultSettings.debugMode;
@@ -4415,6 +4504,6 @@ async function fetchProfilesFallback(selectElement, currentValue) {
         snapshotChat();
         updateInjection();
         updateUI();
-        console.log(LOG_PREFIX, 'v6.5.0 loaded. Connection Settings available');
+        console.log(LOG_PREFIX, 'v6.5.1 loaded. Connection Settings available');
     });
 })();
