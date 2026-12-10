@@ -186,7 +186,9 @@ Every summary is a **minimal diff**, not a redundant recap.
 
 - **Exponential backoff** with jitter for rate limits (429) and server errors (500/502/503/504)
 - **Retry-After header** respected when the server provides one
-- Retries up to 5 times with delays from 2s → 60s; each request times out after 120s
+- Retries up to 5 times with delays from 2s → 60s
+- **Request Timeout** (Summarizer Connection, default 2 minutes, up to 30 minutes or Off). With OpenAI Compatible the wait restarts whenever the model sends anything, reasoning included, so a slow local model that's still thinking isn't cut off; other sources must finish within the time. A timed-out request is cancelled before the retry, so a local server isn't left working on duplicates. Default (SillyTavern's connection) can't be cancelled, so its timeouts aren't retried
+- **Stop** cancels the running request and ends a catch-up
 - **Failed batches are never ghosted** — turns stay visible for the next attempt
 - Network errors, timeouts, and empty responses are all handled gracefully
 - During a backlog catch-up, 3 failures in a row pause the run; progress is kept and it resumes on the next message

@@ -243,6 +243,18 @@
                             <input id="sc_summarizer_response_length" type="number" class="text_pole" min="0" step="100" value="0" placeholder="0 = use preset default" />
                         </div>
 
+                        <!-- Request timeout (#50) -->
+                        <div class="sc-setting-row">
+                            <label for="sc_request_timeout">
+                                <span>Request Timeout</span>
+                                <small>How long to wait for the summarizer before giving up and retrying. With OpenAI Compatible the wait restarts whenever the model sends anything, reasoning included, so only a stalled request (or a very long prompt read) times out. Other sources must finish within this time. Raise it for slow local models; Off waits indefinitely (Stop still works).</small>
+                            </label>
+                            <div class="sc-slider-row">
+                                <input type="range" id="sc_request_timeout" min="0" max="1800" step="30" />
+                                <span id="sc_request_timeout_val" class="sc-val">2m</span>
+                            </div>
+                        </div>
+
                         <!-- Connection Status Indicator -->
                         <div id="summaryception_connection_status" class="sc-connection-status" style="display: none;">
                             <span id="summaryception_connection_status_icon" class="fa-solid fa-circle"></span>
