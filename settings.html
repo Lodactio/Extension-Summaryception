@@ -280,17 +280,17 @@
                         <label for="sc_trigger_mode">
                             <span>Summarize When</span>
                             <small class="sc-hint">
-                                <b>Every N turns</b>: a few turns at a time once you're past your verbatim turns.<br />
-                                <b>Cache Maximizer (keep turns)</b>: waits until SillyTavern would start dropping turns from the prompt, then summarizes down to your verbatim turns in one go. The prompt's start only changes then, so prompt caching keeps working between. Follows your Context Size and Response Length in SillyTavern.<br />
+                                <b>Cache Maximizer (keep turns)</b> (recommended): waits until SillyTavern would start dropping turns from the prompt, then summarizes down to your verbatim turns in one go. The prompt's start only changes then, so prompt caching keeps working between. Follows your Context Size and Response Length in SillyTavern's AI Response Configuration panel (the preset sidebar for Chat Completion); nothing to tune.<br />
                                 <b>Cache Maximizer (keep tokens)</b>: the same, but summarizes down to a number of verbatim tokens.<br />
-                                <b>Token limits</b>: summarizes down to your verbatim tokens once unsummarized history grows past them by the allowed amount.
+                                <b>Token limits</b>: summarizes down to your verbatim tokens once unsummarized history grows past them by the allowed amount.<br />
+                                <b>Every N turns</b>: a few turns at a time once you're past your verbatim turns (the behaviour before 6.5).
                             </small>
                         </label>
                         <select id="sc_trigger_mode" class="text_pole">
-                            <option value="turns">Every N turns</option>
-                            <option value="contextFull">Cache Maximizer (keep turns)</option>
+                            <option value="contextFull">Cache Maximizer (keep turns) — recommended</option>
                             <option value="contextFullTokens">Cache Maximizer (keep tokens)</option>
                             <option value="tokens">Token limits</option>
+                            <option value="turns">Every N turns</option>
                         </select>
                         <small id="sc_context_readout" class="sc-hint sc-context-readout"></small>
                     </div>
@@ -417,14 +417,16 @@
                             <span>Position</span>
                         </label>
                         <select id="sc_injection_position" class="text_pole">
-                            <option value="in_chat">In-chat @ depth (recommended)</option>
-                            <option value="chat_top">Top of chat history (best caching)</option>
+                            <option value="chat_top">Top of chat history (recommended)</option>
+                            <option value="in_chat">In-chat @ depth</option>
                             <option value="after_main">After main prompt / story string</option>
                             <option value="before_main">Before main prompt / story string</option>
                         </select>
                         <small class="sc-hint">
-                            Top of chat history goes before the oldest message still sent; if the context fills up, the oldest
-                            messages are dropped first, and this block with them. Main-prompt positions keep the summary out of the
+                            Top of chat history goes before the oldest message still sent, so the prompt stays the same between
+                            summaries: the best choice for prompt caching. If the context fills up, the oldest messages are dropped
+                            first, and this block with them; the Cache Maximizer pacing modes summarize before that happens.
+                            In-chat @ depth keeps the summary near the latest turns but moves it every turn. Main-prompt positions keep the summary out of the
                             conversation; in Text Completion they need <code>{{anchorBefore}}</code> / <code>{{anchorAfter}}</code>
                             in your context template.
                         </small>
@@ -465,7 +467,7 @@
                     </div>
 
                     <div class="sc-button-row">
-                        <button id="sc_injection_restore" class="menu_button" title="In-chat, depth 12, User, no World Info scan">
+                        <button id="sc_injection_restore" class="menu_button" title="Top of chat history, User, no World Info scan">
                             <i class="fa-solid fa-arrow-rotate-left"></i> Restore Recommended Placement
                         </button>
                     </div>
