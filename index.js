@@ -1,5 +1,5 @@
 /**
- * Summaryception v6.1.0 — Layered Recursive Summarization for SillyTavern
+ * Summaryception v6.2.0 — Layered Recursive Summarization for SillyTavern
  *
  * NON-DESTRUCTIVE: Uses SillyTavern's native /hide and /unhide commands
  * to exclude summarized messages from LLM context while keeping them
@@ -55,6 +55,8 @@ const TUNING = Object.freeze({
 
     // ── Event Debouncing ───────────────────────────────────────────
     deletionSettleDelay:      2000,     // ms — wait after the last deletion before re-summarizing
+    generationIdlePoll:       1000,     // ms — re-check interval while SillyTavern is generating
+    generationIdleSettle:     1500,     // ms — SillyTavern must stay idle this long before summarizing
     messageReceivedDelay:     500,      // ms — delay after new message before summarisation check
     chatChangedDelay:         100,      // ms — delay after chat switch before UI refresh
     catchupInterBatchDelay:   200,      // ms — breathing room between catchup batches
@@ -133,6 +135,7 @@ Write in short phrases, no more than 20; output must be a single line:`,
     savedCustomPrompts: {},        // { name: promptText } — named custom prompt slots
     lastCustomPrompt: '',          // Auto-saved when switching away from custom
     pauseSummarization: false,  // true = stop processing, keep injecting
+    summarizeDelaySeconds: 0,   // extra wait after a reply before summarizing (#37); 0 = right away
     quietNotifications: false,  // true = hide routine progress toasts from automatic summarization; errors still show
     disableGhosting: false,  // true = mark as summarized but don't hide messages
     useSpeakerNames: true,   // true = label passage lines with character/persona names; false = "Player"/"Assistant"
@@ -2249,6 +2252,57 @@ globalThis.summaryceptionGenerateInterceptor = function (chat) {
 
 // ─── Event Handlers ──────────────────────────────────────────────────
 
+/**
+ * True while SillyTavern is generating: its Stop button is shown for every
+ * normal, continue, swipe and group generation, and a stream may still be open.
+ * (MESSAGE_RECEIVED also fires mid-generation: before tool-call follow-ups,
+ * before auto-continue, and between group members.)
+ */
+function isGenerationBusy() {
+    const ctx = SillyTavern.getContext();
+    if (ctx.streamingProcessor && !ctx.streamingProcessor.isFinished) return true;
+    const stop = document.getElementById('mes_stop');
+    return !!stop && getComputedStyle(stop).display !== 'none';
+}
+
+let summarizeTimer = null;
+
+/**
+ * Run a summarization pass once the user's delay has passed and SillyTavern
+ * has been idle for a moment, so it never competes with a reply (#37).
+ * Repeated calls restart the wait.
+ */
+function scheduleSummarization() {
+    clearTimeout(summarizeTimer);
+    const delayMs = Math.max(TUNING.messageReceivedDelay, (Number(getSettings().summarizeDelaySeconds) || 0) * 1000);
+    let idleSince = null;
+
+    const tick = async () => {
+        summarizeTimer = null;
+        if (!getSettings().enabled) return;
+        if (isGenerationBusy()) {
+            idleSince = null;
+            summarizeTimer = setTimeout(tick, TUNING.generationIdlePoll);
+            return;
+        }
+        idleSince = idleSince ?? Date.now();
+        const settleLeft = TUNING.generationIdleSettle - (Date.now() - idleSince);
+        if (settleLeft > 0) {
+            summarizeTimer = setTimeout(tick, settleLeft);
+            return;
+        }
+        await onChatMutated();   // catch any deletion we missed before summarizing
+        await maybeSummarizeTurns();
+        await resummarizeStaleSnippets();   // any left over from an earlier deletion
+        snapshotChat();
+        updateInjection();
+        updateUI();
+    };
+
+    if (delayMs > TUNING.messageReceivedDelay) log(`Summarization check in ${delayMs / 1000}s`);
+    summarizeTimer = setTimeout(tick, delayMs);
+}
+
 function onMessageReceived(messageIndex) {
     if (!getSettings().enabled) return;
     try {
@@ -2256,14 +2310,7 @@ function onMessageReceived(messageIndex) {
         const msg = chat[messageIndex];
         if (msg && !msg.is_user && !msg.is_system) {
             log('New assistant message at index', messageIndex);
-            setTimeout(async () => {
-                await onChatMutated();   // catch any deletion we missed before summarizing
-                await maybeSummarizeTurns();
-                await resummarizeStaleSnippets();   // any left over from an earlier deletion
-                snapshotChat();
-                updateInjection();
-                updateUI();
-            }, TUNING.messageReceivedDelay);
+            scheduleSummarization();
         }
     } catch (e) {
         log('onMessageReceived error:', e);
@@ -2393,6 +2440,8 @@ function updateUI() {
         $('#sc_verbatim_turns').val(s.verbatimTurns);
         $('#sc_verbatim_turns_val').text(s.verbatimTurns);
         $('#sc_turns_per_summary').val(s.turnsPerSummary);
+        $('#sc_summarize_delay').val(s.summarizeDelaySeconds);
+        $('#sc_summarize_delay_val').text(formatDelay(s.summarizeDelaySeconds));
         $('#sc_turns_per_summary_val').text(s.turnsPerSummary);
         $('#sc_snippets_per_layer').val(s.snippetsPerLayer);
         $('#sc_snippets_per_layer_val').text(s.snippetsPerLayer);
@@ -2689,6 +2738,12 @@ function updateSnippetBrowser() {
     });
 }
 
+function formatDelay(seconds) {
+    const s = Number(seconds) || 0;
+    if (s <= 0) return 'Off';
+    return s < 60 ? `${s}s` : `${Math.floor(s / 60)}m${s % 60 ? ` ${s % 60}s` : ''}`;
+}
+
 function escapeHtml(text) {
     const div = document.createElement('div');
     div.textContent = text;
@@ -2772,6 +2827,13 @@ function bindUIEvents() {
         { id: '#sc_snippets_per_promotion', key: 'snippetsPerPromotion', display: '#sc_snippets_per_promotion_val' },
         { id: '#sc_max_layers', key: 'maxLayers', display: '#sc_max_layers_val' },
     ];
+
+    $(document).on('input', '#sc_summarize_delay', function () {
+        const val = parseInt($(this).val(), 10) || 0;
+        getSettings().summarizeDelaySeconds = val;
+        $('#sc_summarize_delay_val').text(formatDelay(val));
+        saveSettings();
+    });
 
     for (const sl of sliders) {
         $(document).on('input', sl.id, function () {
@@ -3592,6 +3654,6 @@ async function fetchProfilesFallback(selectElement, currentValue) {
         snapshotChat();
         updateInjection();
         updateUI();
-        console.log(LOG_PREFIX, 'v6.1.0 loaded. Connection Settings available');
+        console.log(LOG_PREFIX, 'v6.2.0 loaded. Connection Settings available');
     });
 })();

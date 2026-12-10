@@ -215,6 +215,7 @@ All settings are in the SillyTavern Extensions panel under **🧠 Summaryception
 |---|---|---|
 | Verbatim Assistant Turns to Keep | 10 | Recent assistant turns kept word-for-word |
 | Turns per Summary Batch | 3 | Oldest turns summarized together per trigger |
+| Delay After Reply | Off | Extra wait after a reply before summarizing (up to 5 minutes), e.g. so it runs while you write. Summarizing always waits until SillyTavern has finished generating, including continues, group replies and tool calls; a new reply restarts the wait |
 | Max Snippets per Layer | 20 | Max snippets before promoting to next layer |
 | Snippets per Promotion | 3 | How many snippets merge on promotion |
 | Maximum Layer Depth | 5 | Number of layers (Layer 0 to Layer 4 by default) |

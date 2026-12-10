@@ -7,7 +7,7 @@
     "css": "style.css",
     "generate_interceptor": "summaryceptionGenerateInterceptor",
     "author": "Lodactio",
-    "version": "6.1.0",
+    "version": "6.2.0",
     "homePage": "https://github.com/Lodactio/Extension-Summaryception",
     "auto_update": true
 }
