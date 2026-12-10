@@ -80,6 +80,16 @@ When a layer goes over its limit (default: 20 snippets), the oldest snippets are
 
 Each layer multiplies the turn coverage per snippet while maintaining coherent narrative continuity. The deepest allowed layer (set by **Maximum Layer Depth**, default 5, so Layers 0–4) is never promoted further: it keeps growing past the per-layer limit.
 
+### Snippets Remember Their Sources
+
+Since 6.3, every snippet knows which chat turns it covers, and a merged snippet knows which snippets it was made from. Merged-away snippets aren't thrown away: they're kept in the chat's metadata (a 1,000-turn chat adds roughly 150 KB). That's what lets you:
+
+- **Regenerate any snippet** — Layer 0 from its messages, deeper ones from their original input
+- **Delete a deeper snippet without losing turns** — its sources go back to the layer below and are merged again later
+- **Keep memory honest when the chat changes** — deleted messages, inserted messages and branches are followed through every layer; deeper snippets built from changed turns are marked ⚠️ until you regenerate them
+
+Snippets merged before 6.3 didn't record their sources; they keep working but can't be rebuilt individually.
+
 ---
 
 ## 📊 The Math
@@ -130,6 +140,7 @@ Summaryception never deletes your messages. Summarized turns are **ghosted** —
 
 - 👻 Ghosting uses SillyTavern's native `/hide`, so ghosted messages show the usual hidden-message ghost icon
 - Messages you hid yourself, `/comment` notes and tool-call records are never marked as ghosted
+- 📌 Pinned messages are never hidden (see **Pin Messages** under Built-in Tools)
 - Clear Memory unhides only what Summaryception hid; everything else that was hidden stays hidden
 - Your chat file is never modified destructively
 
@@ -202,11 +213,11 @@ All settings are in the SillyTavern Extensions panel under **🧠 Summaryception
 
 | Section | Contents |
 |---|---|
-| 🗂️ **Memory** | Snippet Browser, Injection Preview, Import / Export / Clear Memory |
+| 🗂️ **Memory** | Snippet Browser, Injection Preview, Next Turn Summary Input, Import / Export / Clear Memory |
 | 🔌 **Summarizer Connection** | Connection source and its settings, response length |
-| 🔄 **Summarization Pacing** | Verbatim turns, batch size, layer settings |
+| 🔄 **Summarization Pacing** | Verbatim turns, batch size, delay after reply, layer settings |
 | 📍 **Injection** | Where the summary goes in the prompt, wrapper template |
-| ✏️ **Prompts** | System prompt, prompt preset and saved custom prompts, user prompt, strip patterns |
+| ✏️ **Prompts** | System prompt, prompt preset and saved custom prompts, user prompt, speaker names, regex scripts, strip patterns |
 | 🧰 **Compatibility & Maintenance** | Disable Message Hiding, Repair Orphans, Reset to Defaults, debug logging |
 
 ### Summarization Pacing
@@ -292,7 +303,7 @@ Summaryception can use different backends for summarization, independent of your
 - **Injection Preview** — See exactly what gets sent to the LLM
 - **Next Turn Summary Input** — The turns the next Layer 0 summary will be fed (`{{story_txt}}`), after regex scripts, with which turns they are, whether they're due yet, and how many messages your regex changed
 - **Snippet Browser** — Browse, edit, regenerate, and delete individual snippets across all layers. Each snippet shows the turns it covers and, for deeper layers, how many snippets it was made from (🌱 marks a seed snippet). Every snippet can be regenerated: Layer 0 from its chat messages, deeper ones from the snippets they were made from. Deleting a deeper snippet offers to put those snippets back in the layer below, so nothing drops out of memory. ⚠️ marks a snippet built from turns that have since been deleted; regenerating it rebuilds what changed underneath first
-- **Export/Import** — Save the current chat's memory as JSON. Importing into the same chat restores it. Importing into a different chat (e.g. continuing a story in a fresh chat) offers to carry the snippets over as earlier history: they keep their layers, and the new chat's own messages stay visible and are summarized normally. Importing again replaces previously imported snippets instead of duplicating them; the Snippet Browser labels them *imported*
+- **Export/Import** — Save the current chat's memory as JSON. Importing into the same chat restores it. Importing into a different chat (e.g. continuing a story in a fresh chat) offers to carry the snippets over as earlier history: they keep their layers, and the new chat's own messages stay visible and are summarized normally. Importing again replaces previously imported snippets instead of duplicating them; the Snippet Browser labels them *imported*. Exports include each snippet's sources, so imported deeper snippets can still be regenerated
 - **Force Summarize** — Summarize every turn past the verbatim limit now, even while paused
 - **Stop** — Abort any running summarization, progress saved
 - **Repair Orphans** — Find assistant messages left hidden without a Summaryception marker (for example after an interrupted run) and, after you confirm, unhide them. Comments and tool-call records are never touched; messages you hid yourself look the same as orphans, so check the list it shows
