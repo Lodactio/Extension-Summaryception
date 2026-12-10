@@ -8,6 +8,31 @@ Summaryception is a non-destructive, context-aware memory system for [SillyTaver
 
 ---
 
+## 📥 Installation
+
+### Requirements
+
+- **SillyTavern 1.16.0+** (release or staging). Older versions use an incompatible `generateRaw` signature and will not work correctly.
+
+### From SillyTavern UI
+1. Open **Extensions** → **Install Extension**
+2. Paste: `https://github.com/Lodactio/Extension-Summaryception`
+3. Click Install
+4. Find **🧠 Summaryception** in Extensions settings
+
+### Manual
+```bash
+cd SillyTavern/data/default-user/extensions/third-party/
+git clone https://github.com/Lodactio/Extension-Summaryception
+```
+Restart SillyTavern and enable the extension.
+
+### That's it
+
+The defaults work out of the box: Summaryception summarizes with your current SillyTavern connection, waits until the context fills, and places the memory where prompt caching keeps working. The only setting it follows is SillyTavern's own **Context Size** (and Response Length), set in the AI Response Configuration panel; with Chat Completion that's the preset sidebar. Everything else is optional tuning.
+
+---
+
 ## ✨ The Problem
 
 Every roleplayer hits the same wall:
@@ -339,31 +364,6 @@ Summaryception can use different backends for summarization, independent of your
 - **Deleting Messages** — Delete messages normally and Summaryception follows: snippets whose turns are all gone are removed, snippets that lost some of their turns are re-summarized in place, and everything after shifts to match. Deeper snippets built from deleted turns are marked ⚠️ for regenerating. Branching trims memory the same way: deeper snippets that reach past the branch point are taken apart into what they were made from. Snippets merged before 6.3 didn't record their sources, so they show as *older merge, can't be rebuilt*. Inserting messages mid-chat (e.g. `/sendas at=`) is handled too
 - **Editing Messages** — Edit (or swipe) a message that's already been summarized and the snippet covering it is re-summarized; deeper snippets built from it are marked ⚠️. Edits made while Summaryception wasn't watching are caught next time the chat opens. Snippets you've edited by hand are never overwritten automatically: they're marked ⚠️ and left for you to regenerate
 - **Slash Commands** — `/sc-status` (layer status), `/sc-preview` (the block that would be injected), `/sc-clear` (clear this chat's memory and unghost its messages), `/sc-pin` / `/sc-unpin` (pin or unpin a message; defaults to the last one)
-
----
-
-## 📥 Installation
-
-### Requirements
-
-- **SillyTavern 1.16.0+** (release or staging). Older versions use an incompatible `generateRaw` signature and will not work correctly.
-
-### From SillyTavern UI
-1. Open **Extensions** → **Install Extension**
-2. Paste: `https://github.com/Lodactio/Extension-Summaryception`
-3. Click Install
-4. Find **🧠 Summaryception** in Extensions settings
-
-### Manual
-```bash
-cd SillyTavern/data/default-user/extensions/third-party/
-git clone https://github.com/Lodactio/Extension-Summaryception
-```
-Restart SillyTavern and enable the extension.
-
-### That's it
-
-The defaults work out of the box: Summaryception summarizes with your current SillyTavern connection, waits until the context fills, and places the memory where prompt caching keeps working. The only setting it follows is SillyTavern's own **Context Size** (and Response Length), set in the AI Response Configuration panel; with Chat Completion that's the preset sidebar. Everything else is optional tuning.
 
 ---
 
