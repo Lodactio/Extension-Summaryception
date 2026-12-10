@@ -1,5 +1,5 @@
 /**
- * Summaryception v6.4.0 — Layered Recursive Summarization for SillyTavern
+ * Summaryception v6.5.0 — Layered Recursive Summarization for SillyTavern
  *
  * NON-DESTRUCTIVE: Uses SillyTavern's native /hide and /unhide commands
  * to exclude summarized messages from LLM context while keeping them
@@ -101,6 +101,9 @@ const RETRY_CONFIG = Object.freeze({
 const defaultSettings = Object.freeze({
     enabled: true,
     verbatimTurns: 10,
+    triggerMode: 'turns',    // turns | contextFull | contextFullTokens | tokens (#25)
+    verbatimTokens: 8000,    // token modes: verbatim history to keep after summarizing
+    tokenAllowance: 4000,    // 'tokens' mode: growth allowed past verbatimTokens before summarizing
     turnsPerSummary: 3,
     snippetsPerLayer: 20,
     snippetsPerPromotion: 3,
@@ -1172,11 +1175,16 @@ function planNextBatch() {
 function updatePassagePreview() {
     const s = getSettings();
     const plan = planNextBatch();
+    const mode = effectiveTriggerMode();
     let info;
     if (!plan) {
         info = 'Nothing waiting to be summarized.';
     } else {
-        const when = plan.due ? 'due now' : `due after ${plan.turnsUntilDue} more repl${plan.turnsUntilDue === 1 ? 'y' : 'ies'}`;
+        const when = mode === 'contextFull' || mode === 'contextFullTokens'
+            ? 'due when the context fills'
+            : mode === 'tokens'
+                ? 'due when unsummarized history passes your token limit'
+                : plan.due ? 'due now' : `due after ${plan.turnsUntilDue} more repl${plan.turnsUntilDue === 1 ? 'y' : 'ies'}`;
         const regex = s.applyRegexToPassage === false
             ? 'regex scripts off'
             : !regexEngine
@@ -1942,6 +1950,283 @@ async function callSummarizer(storyTxt, contextStr, promptOverride = '') {
     }
 }
 
+// ─── Token-Aware Pacing (#25) ────────────────────────────────────────
+//
+// Besides "every N turns", summarizing can wait until it's needed:
+//   contextFull        — when SillyTavern would start dropping turns, summarize down to Verbatim Turns
+//   contextFullTokens  — same trigger, summarize down to Verbatim Tokens
+//   tokens             — when unsummarized history passes Verbatim Tokens + Allowed Growth, summarize down to Verbatim Tokens
+// "Would drop" is predicted from the real prompt of the last generation,
+// counted with SillyTavern's tokenizer, against Context Size minus Response
+// Length, so it follows whatever the user sets in SillyTavern.
+
+const TRIGGER_MODES = ['turns', 'contextFull', 'contextFullTokens', 'tokens'];
+let promptMeasure = null;    // { chatId, type, tokens, chatLen, nonSystem, dropped, stale }
+let measurePending = null;   // set by GENERATION_STARTED for the user's own generations
+let drainTarget = null;      // { chatId, keep } while summarizing down after a trigger
+let contextFullWarnedFor = null;
+const tokenCache = new Map();
+
+function currentChatId() {
+    try { return SillyTavern.getContext().getCurrentChatId?.() ?? null; } catch { return null; }
+}
+
+function triggerMode() {
+    const m = getSettings().triggerMode;
+    return TRIGGER_MODES.includes(m) ? m : 'turns';
+}
+
+/** Summarized messages leave the prompt either way (hidden, or dropped by the interceptor with hiding off). */
+function effectiveTriggerMode() {
+    return triggerMode();
+}
+
+/** In the prompt SillyTavern builds: not hidden and not summarized. */
+function inPrompt(m) {
+    return !!m && !m.is_system && !m.extra?.sc_ghosted;
+}
+
+async function countTokens(text) {
+    const str = String(text ?? '');
+    if (!str) return 0;
+    const key = `${str.length}:${hashText(str)}`;
+    if (tokenCache.has(key)) return tokenCache.get(key);
+    let n;
+    try {
+        const ctx = SillyTavern.getContext();
+        n = typeof ctx.getTokenCountAsync === 'function' ? await ctx.getTokenCountAsync(str) : Math.ceil(str.length / 3.5);
+    } catch {
+        n = Math.ceil(str.length / 3.5);
+    }
+    if (tokenCache.size > 5000) tokenCache.clear();
+    tokenCache.set(key, n);
+    return n;
+}
+
+function messageTokens(m) {
+    return countTokens(`${m?.name ?? ''}: ${m?.mes ?? ''}`);
+}
+
+/** Context Size minus Response Length, as SillyTavern trims to. */
+function getPromptBudget() {
+    const ctx = SillyTavern.getContext();
+    let max, response;
+    if (ctx.mainApi === 'openai') {
+        const o = ctx.chatCompletionSettings || {};
+        max = Number(o.openai_max_context) || Number($('#openai_max_context').val());
+        response = Number(o.openai_max_tokens) || Number($('#openai_max_tokens').val()) || 0;
+    } else {
+        max = Number(ctx.maxContext) || Number($('#max_context').val());
+        response = Number($('#amount_gen').val()) || 0;
+    }
+    if (!max || max <= 0) return null;
+    return { max, response, budget: Math.max(0, max - response) };
+}
+
+/** Messages in the prompt that summarizing can take out: shown, not pinned, not ours. */
+function isTailMessage(chat, i) {
+    const m = chat[i];
+    return !!m && !m.is_system && !m.extra?.sc_ghosted && !isPinned(m);
+}
+
+async function tailTokens(chat) {
+    let n = 0;
+    for (let i = 0; i < chat.length; i++) if (isTailMessage(chat, i)) n += await messageTokens(chat[i]);
+    return n;
+}
+
+/**
+ * How many of the newest visible assistant turns fit in `limit` tokens
+ * (each turn with the messages before it; anything after the last reply
+ * counts too). Always at least one.
+ */
+async function turnsToKeepForTokens(chat, visibleTurns, limit) {
+    let running = 0;
+    const lastIdx = visibleTurns.length ? visibleTurns[visibleTurns.length - 1].index : -1;
+    for (let i = lastIdx + 1; i < chat.length; i++) if (isTailMessage(chat, i)) running += await messageTokens(chat[i]);
+    let keep = 0;
+    for (let k = visibleTurns.length - 1; k >= 0; k--) {
+        const from = k > 0 ? visibleTurns[k - 1].index + 1 : 0;
+        let t = 0;
+        for (let i = from; i <= visibleTurns[k].index; i++) if (isTailMessage(chat, i)) t += await messageTokens(chat[i]);
+        if (keep >= 1 && running + t > limit) break;
+        running += t;
+        keep++;
+    }
+    return { keep, tokens: running };
+}
+
+function onGenerationStartedMeasure(type, _params, dryRun) {
+    if (dryRun) return;   // SillyTavern runs dry builds inside real generations; leave the pending one alone
+    measurePending = type === 'quiet' ? null : { type, chatId: currentChatId() };
+}
+
+async function recordPromptMeasure(text, messageCount) {
+    const pending = measurePending;
+    measurePending = null;
+    if (!pending || pending.chatId !== currentChatId()) return;
+    const { chat } = SillyTavern.getContext();
+    const chatLen = chat.length;
+    const nonSystem = chat.filter(inPrompt).length;
+    // SillyTavern records how many chat messages fit right after this event.
+    setTimeout(() => {
+        if (!promptMeasure || promptMeasure.chatLen !== chatLen) return;
+        const id = Number(SillyTavern.getContext().chatMetadata?.lastInContextMessageId);
+        if (Number.isFinite(id)) promptMeasure.dropped = Math.max(0, nonSystem - (chatLen - id));
+    }, 0);
+    promptMeasure = { chatId: pending.chatId, type: pending.type, tokens: 0, chatLen, nonSystem, dropped: 0, stale: false };
+    const measure = promptMeasure;
+    measure.tokens = await countTokens(text) + messageCount * 3;
+    updateContextReadout();
+}
+
+function onChatCompletionPromptReady(data) {
+    if (!measurePending || data?.dryRun || !Array.isArray(data?.chat)) return;
+    if (SillyTavern.getContext().mainApi !== 'openai') return;
+    const text = data.chat.map(m => typeof m?.content === 'string'
+        ? m.content
+        : Array.isArray(m?.content) ? m.content.map(p => p?.text ?? '').join('\n') : '').join('\n');
+    recordPromptMeasure(text, data.chat.length);
+}
+
+function onTextPromptReady(data) {
+    if (!measurePending || data?.dryRun || typeof data?.prompt !== 'string') return;
+    if (SillyTavern.getContext().mainApi === 'openai') return;   // also fired, with an empty prompt, for chat completion
+    recordPromptMeasure(data.prompt, 0);
+}
+
+/**
+ * Will the next turn still fit? Last prompt + messages added since + the
+ * largest recent user message + 1% slack, against the budget.
+ */
+async function predictContext(chat) {
+    const budget = getPromptBudget();
+    const m = promptMeasure;
+    if (!budget || !m || m.chatId !== currentChatId() || m.stale) return null;
+    const from = m.type === 'swipe' ? m.chatLen - 1 : m.chatLen;
+    let added = 0;
+    for (let i = Math.max(0, from); i < chat.length; i++) if (inPrompt(chat[i])) added += await messageTokens(chat[i]);
+    let userEst = 0, seen = 0;
+    for (let i = chat.length - 1; i >= 0 && seen < 3; i--) {
+        if (chat[i]?.is_user && inPrompt(chat[i])) { userEst = Math.max(userEst, await messageTokens(chat[i])); seen++; }
+    }
+    userEst = Math.max(userEst, 50);
+    const slack = Math.ceil(budget.budget * 0.01);
+    const next = m.tokens + added + userEst + slack;
+    return { ...budget, last: m.tokens, next, free: budget.budget - m.tokens, willOverflow: next > budget.budget || m.dropped > 0, dropped: m.dropped };
+}
+
+/** Summarizing changed the prompt, so the last measurement no longer predicts the next one. */
+function markPromptMeasureStale() {
+    if (promptMeasure) promptMeasure.stale = true;
+}
+
+/**
+ * Decide whether to summarize now and how many visible assistant turns to
+ * keep. `burst` means summarize all the way down in one go.
+ */
+async function evaluatePacing(chat, visibleTurns) {
+    const s = getSettings();
+    const mode = effectiveTriggerMode();
+    if (mode === 'turns') return { mode, due: visibleTurns.length > s.verbatimTurns, keep: s.verbatimTurns };
+
+    const chatId = currentChatId();
+    if (drainTarget?.chatId === chatId && visibleTurns.length > drainTarget.keep) {
+        return { mode, due: true, keep: drainTarget.keep, burst: true, backlog: false };
+    }
+    drainTarget = null;
+
+    let fire = false, dropped = 0, ctxInfo = null;
+    if (mode === 'tokens') {
+        fire = (await tailTokens(chat)) > (Number(s.verbatimTokens) || 0) + (Number(s.tokenAllowance) || 0);
+    } else {
+        ctxInfo = await predictContext(chat);
+        if (ctxInfo) { fire = ctxInfo.willOverflow; dropped = ctxInfo.dropped; }
+    }
+    if (!fire) return { mode, due: false, keep: visibleTurns.length };
+
+    const keep = mode === 'contextFull'
+        ? s.verbatimTurns
+        : (await turnsToKeepForTokens(chat, visibleTurns, Number(s.verbatimTokens) || 0)).keep;
+    if (visibleTurns.length <= keep) {
+        if (ctxInfo && contextFullWarnedFor !== chatId) {
+            contextFullWarnedFor = chatId;
+            routineToast('warning',
+                `The prompt is nearly full (${ctxInfo.last.toLocaleString()} of ${ctxInfo.budget.toLocaleString()} tokens) even with only your verbatim turns left, so SillyTavern will start dropping turns. Keep fewer verbatim ${mode === 'contextFull' ? 'turns' : 'tokens'}, or raise Context Size.`,
+                'Summaryception', { timeOut: TUNING.toastExtended });
+        }
+        return { mode, due: false, keep };
+    }
+    drainTarget = { chatId, keep };
+    const backlogMessages = 2 * s.turnsPerSummary * TUNING.backlogMultiplier;
+    return { mode, due: true, keep, burst: true, backlog: dropped > backlogMessages };
+}
+
+/** Turns to keep for Force Summarize: the mode's own target, whether or not it's due. */
+async function forceKeepTarget(chat, visibleTurns) {
+    const s = getSettings();
+    const mode = effectiveTriggerMode();
+    if (mode === 'contextFullTokens' || mode === 'tokens') {
+        return (await turnsToKeepForTokens(chat, visibleTurns, Number(s.verbatimTokens) || 0)).keep;
+    }
+    return s.verbatimTurns;
+}
+
+/** Summarize down to `keep` visible turns, stopping if SillyTavern starts generating. */
+async function drainTo(keep) {
+    const { chat } = SillyTavern.getContext();
+    let visible = getAssistantTurns(chat).filter(t => isLiveTurn(chat, t.index));
+    const total = visible.length - keep;
+    if (total <= 0) { drainTarget = null; return; }
+    const why = effectiveTriggerMode() === 'tokens' ? 'Unsummarized history passed your limit' : 'Context nearly full';
+    routineToast('info', `${why} — summarizing ${total} turn${total === 1 ? '' : 's'}…`, 'Summaryception', { timeOut: TUNING.toastLong, progressBar: true });
+    while (visible.length > keep) {
+        if (isGenerationBusy()) { log('Generation started; pausing until the next reply.'); return; }
+        const ok = await summarizeOneBatch(visible, { silent: true, maxTurns: visible.length - keep });
+        if (!ok) return;
+        markPromptMeasureStale();
+        visible = getAssistantTurns(chat).filter(t => isLiveTurn(chat, t.index));
+    }
+    drainTarget = null;
+    log(`Summarized down to ${visible.length} verbatim turns.`);
+}
+
+/** One line describing pacing for the Pacing section and the summary-input preview. */
+async function pacingStatus() {
+    const s = getSettings();
+    const mode = effectiveTriggerMode();
+    const { chat } = SillyTavern.getContext();
+    if (!chat?.length) return '';
+    if (mode === 'turns') return '';
+    if (mode === 'tokens') {
+        const tail = await tailTokens(chat);
+        const at = (Number(s.verbatimTokens) || 0) + (Number(s.tokenAllowance) || 0);
+        return `Unsummarized history: ~${tail.toLocaleString()} tokens · summarizes past ${at.toLocaleString()}, down to ${Number(s.verbatimTokens).toLocaleString()}`;
+    }
+    const budget = getPromptBudget();
+    const m = promptMeasure;
+    if (!budget) return 'Context size unknown.';
+    if (!m || m.chatId !== currentChatId()) return `Budget ${budget.budget.toLocaleString()} tokens (Context Size ${budget.max.toLocaleString()} − Response ${budget.response.toLocaleString()}) · measured on the next reply`;
+    const pct = Math.round((m.tokens / Math.max(1, budget.budget)) * 100);
+    return `Last prompt: ~${m.tokens.toLocaleString()} / ${budget.budget.toLocaleString()} tokens (${pct}%)${m.stale ? ', before the last summary' : ''}`
+        + ` · summarizes when the next turn wouldn't fit${m.dropped ? ` · SillyTavern dropped ${m.dropped} message${m.dropped === 1 ? '' : 's'}` : ''}`;
+}
+
+function updateContextReadout() {
+    pacingStatus().then(t => {
+        $('#sc_context_readout').text(t).toggle(!!t);
+    }).catch(() => {});
+}
+
+function refreshPacingModeUI() {
+    const m = triggerMode();
+    $('#sc_trigger_mode').val(m);
+    $('#sc_row_verbatim_turns').toggle(m === 'turns' || m === 'contextFull');
+    $('#sc_row_verbatim_tokens').toggle(m === 'contextFullTokens' || m === 'tokens');
+    $('#sc_row_token_allowance').toggle(m === 'tokens');
+    updateContextReadout();
+}
+
 // ─── Core: Summarize Oldest Verbatim Turns ──────────────────────────
 
 async function maybeSummarizeTurns() {
@@ -1956,37 +2241,49 @@ async function maybeSummarizeTurns() {
     const allAssistantTurns = getAssistantTurns(chat);
     const visibleTurns = allAssistantTurns.filter(t => isLiveTurn(chat, t.index));
 
-    log(`Visible assistant turns: ${visibleTurns.length}, limit: ${s.verbatimTurns}`);
+    const pace = await evaluatePacing(chat, visibleTurns);
+    const keep = pace.keep;
+    log(`Visible assistant turns: ${visibleTurns.length}, keep: ${keep} (${pace.mode}${pace.due ? ', due' : ''})`);
 
-    if (visibleTurns.length <= s.verbatimTurns) return;
+    if (!pace.due || visibleTurns.length <= keep) return;
 
-    const overflow = visibleTurns.length - s.verbatimTurns;
+    const overflow = visibleTurns.length - keep;
 
     // ─── Backlog detection ───────────────────────────────────────
+    // Token modes summarize in bursts by design; only ask when the chat
+    // already had turns falling out of the prompt (an old backlog).
     const backlogThreshold = s.turnsPerSummary * TUNING.backlogMultiplier;
+    const askAboutBacklog = pace.burst ? pace.backlog : overflow > backlogThreshold;
 
-    if (overflow > backlogThreshold && !catchupDismissed) {
+    if (askAboutBacklog && !catchupDismissed) {
         log(`Large backlog detected: ${overflow} turns over limit`);
 
         const batchesNeeded = Math.ceil(overflow / s.turnsPerSummary);
         const choice = await showCatchupDialog(overflow, batchesNeeded);
 
         if (choice === 'skip') {
-            const cutoff = visibleTurns[visibleTurns.length - s.verbatimTurns - 1];
+            const cutoff = visibleTurns[visibleTurns.length - keep - 1];
             if (cutoff) {
                 store.summarizedUpTo = cutoff.index;
                 log(`Skipped backlog. summarizedUpTo set to ${store.summarizedUpTo}`);
             }
             catchupDismissed = true;
+            drainTarget = null;
             await saveChatStore();
             return;
         } else if (choice === 'catchup') {
-            await runCatchup(visibleTurns, overflow);
+            await runCatchup(visibleTurns, overflow, keep);
+            if (pace.burst) { drainTarget = null; markPromptMeasureStale(); }
             return;
         } else if (choice === 'partial') {
             await summarizeOneBatch(visibleTurns);
             return;
         }
+        return;
+    }
+
+    if (pace.burst) {
+        await drainTo(keep);
         return;
     }
 
@@ -1999,14 +2296,14 @@ async function maybeSummarizeTurns() {
     }
 
     const remaining = getAssistantTurns(chat).filter(t => isLiveTurn(chat, t.index));
-    if (remaining.length > s.verbatimTurns && remaining.length - s.verbatimTurns <= backlogThreshold) {
+    if (remaining.length > keep && remaining.length - keep <= backlogThreshold) {
         await maybeSummarizeTurns();
     }
 }
 
 // ─── Core: Single Batch Summarization ────────────────────────────────
 
-async function summarizeOneBatch(visibleTurns) {
+async function summarizeOneBatch(visibleTurns, { silent = false, maxTurns = Infinity } = {}) {
     trace('>>> ENTERING summarizeOneBatch');
     trace('  visibleTurns:', visibleTurns?.length ?? 'UNDEFINED');
 
@@ -2029,7 +2326,7 @@ async function summarizeOneBatch(visibleTurns) {
         return false;
     }
 
-    const batchSize = Math.min(s.turnsPerSummary, eligibleTurns.length);
+    const batchSize = Math.min(s.turnsPerSummary, eligibleTurns.length, Math.max(1, maxTurns));
     const batch = eligibleTurns.slice(0, batchSize);
 
     if (batch.length === 0) {
@@ -2069,7 +2366,7 @@ async function summarizeOneBatch(visibleTurns) {
 
         const contextStr = buildFullContext(0);
 
-        routineToast('info', `Summarizing ${batch.length} turn${batch.length > 1 ? 's' : ''}…`, 'Summaryception', {
+        if (!silent) routineToast('info', `Summarizing ${batch.length} turn${batch.length > 1 ? 's' : ''}…`, 'Summaryception', {
             timeOut: TUNING.toastMedium,
             progressBar: true,
         });
@@ -2118,7 +2415,7 @@ async function summarizeOneBatch(visibleTurns) {
 
 // ─── Core: Inner Batch for Catchup ───────────────────────────────────
 
-async function summarizeOneBatchFromTurns(visibleTurns) {
+async function summarizeOneBatchFromTurns(visibleTurns, maxTurns = Infinity) {
     trace('>>> ENTERING summarizeOneBatchFromTurns');
     trace('  visibleTurns:', visibleTurns?.length ?? 'UNDEFINED');
 
@@ -2141,7 +2438,7 @@ async function summarizeOneBatchFromTurns(visibleTurns) {
         return false;
     }
 
-    const batchSize = Math.min(s.turnsPerSummary, eligibleTurns.length);
+    const batchSize = Math.min(s.turnsPerSummary, eligibleTurns.length, Math.max(1, maxTurns));
     const batch = eligibleTurns.slice(0, batchSize);
 
     trace('  batchSize:', batchSize);
@@ -2245,7 +2542,7 @@ async function summarizeOneBatchFromTurns(visibleTurns) {
 
 // ─── Core: Catchup Processing ────────────────────────────────────────
 
-async function runCatchup(visibleTurns, overflow) {
+async function runCatchup(visibleTurns, overflow, keep = getSettings().verbatimTurns) {
 
     trace('>>> ENTERING runCatchup');
     trace('  visibleTurns:', visibleTurns?.length ?? 'UNDEFINED');
@@ -2288,13 +2585,13 @@ async function runCatchup(visibleTurns, overflow) {
 
             trace(`  currentVisible turns: ${currentVisible.length}, verbatimTurns limit: ${s.verbatimTurns}`);
 
-            if (currentVisible.length <= s.verbatimTurns) {
+            if (currentVisible.length <= keep) {
                 trace('  Visible turns now within limit, breaking');
                 break;
             }
 
             trace('  About to call summarizeOneBatchFromTurns...');
-            const result = await summarizeOneBatchFromTurns(currentVisible);
+            const result = await summarizeOneBatchFromTurns(currentVisible, currentVisible.length - keep);
 
             if (result === true) {
                 trace('  >>> summarizeOneBatchFromTurns returned SUCCESS');
@@ -2802,6 +3099,11 @@ function updateUI() {
         $('#sc_use_speaker_names').prop('checked', s.useSpeakerNames !== false);
         $('#sc_apply_regex').prop('checked', s.applyRegexToPassage !== false);
         refreshLayerPromptUI();
+        $('#sc_verbatim_tokens').val(s.verbatimTokens);
+        $('#sc_verbatim_tokens_val').text(Number(s.verbatimTokens).toLocaleString());
+        $('#sc_token_allowance').val(s.tokenAllowance);
+        $('#sc_token_allowance_val').text(Number(s.tokenAllowance).toLocaleString());
+        refreshPacingModeUI();
         $('#sc_verbatim_turns').val(s.verbatimTurns);
         $('#sc_verbatim_turns_val').text(s.verbatimTurns);
         $('#sc_turns_per_summary').val(s.turnsPerSummary);
@@ -3196,6 +3498,24 @@ function bindUIEvents() {
 
     $(document).on('click', '#sc_refresh_passage_preview', () => updatePassagePreview());
 
+    // Pacing mode (#25)
+    $(document).on('change', '#sc_trigger_mode', function () {
+        getSettings().triggerMode = String($(this).val());
+        drainTarget = null;
+        saveSettings();
+        refreshPacingModeUI();
+        updatePassagePreview();
+    });
+    for (const [id, key] of [['#sc_verbatim_tokens', 'verbatimTokens'], ['#sc_token_allowance', 'tokenAllowance']]) {
+        $(document).on('input', id, function () {
+            const v = parseInt($(this).val(), 10);
+            getSettings()[key] = v;
+            $(`${id}_val`).text(v.toLocaleString());
+            saveSettings();
+            updateContextReadout();
+        });
+    }
+
     // Per-layer merge prompts
     $(document).on('change', '#sc_layer_prompt_layer', () => refreshLayerPromptUI(true));
     $(document).on('input', '#sc_layer_prompt', function () {
@@ -3464,15 +3784,18 @@ function bindUIEvents() {
             const allAssistantTurns = getAssistantTurns(chat);
             const visibleTurns = allAssistantTurns.filter(t => isLiveTurn(chat, t.index));
 
-            if (visibleTurns.length <= s.verbatimTurns) {
+            const keep = await forceKeepTarget(chat, visibleTurns);
+            if (visibleTurns.length <= keep) {
                 toastr.info('Nothing to summarize — visible turns are within the verbatim limit.', 'Summaryception');
                 return;
             }
 
-            const overflow = visibleTurns.length - s.verbatimTurns;
+            const overflow = visibleTurns.length - keep;
             toastr.info(`${overflow} turns to process. Starting...`, 'Summaryception', { timeOut: TUNING.toastDefault });
 
-            await runCatchup(visibleTurns, overflow);
+            await runCatchup(visibleTurns, overflow, keep);
+            drainTarget = null;
+            markPromptMeasureStale();
             updateInjection();
         } finally {
             $(this).prop('disabled', false).html('<i class="fa-solid fa-bolt"></i> Force Summarize Now');
@@ -3730,6 +4053,9 @@ function bindUIEvents() {
 
         // Reset sliders
         s.verbatimTurns = defaultSettings.verbatimTurns;
+        s.triggerMode = defaultSettings.triggerMode;
+        s.verbatimTokens = defaultSettings.verbatimTokens;
+        s.tokenAllowance = defaultSettings.tokenAllowance;
         s.turnsPerSummary = defaultSettings.turnsPerSummary;
         s.snippetsPerLayer = defaultSettings.snippetsPerLayer;
         s.snippetsPerPromotion = defaultSettings.snippetsPerPromotion;
@@ -4078,6 +4404,9 @@ async function fetchProfilesFallback(selectElement, currentValue) {
         if (ev) eventSource.on(ev, () => refreshPinButtons());
     }
     eventSource.on(event_types.GENERATION_STARTED, onGenerationStarted);
+    eventSource.on(event_types.GENERATION_STARTED, onGenerationStartedMeasure);
+    if (event_types.CHAT_COMPLETION_PROMPT_READY) eventSource.on(event_types.CHAT_COMPLETION_PROMPT_READY, onChatCompletionPromptReady);
+    if (event_types.GENERATE_AFTER_COMBINE_PROMPTS) eventSource.on(event_types.GENERATE_AFTER_COMBINE_PROMPTS, onTextPromptReady);
 
     registerSlashCommands();
 
@@ -4086,6 +4415,6 @@ async function fetchProfilesFallback(selectElement, currentValue) {
         snapshotChat();
         updateInjection();
         updateUI();
-        console.log(LOG_PREFIX, 'v6.4.0 loaded. Connection Settings available');
+        console.log(LOG_PREFIX, 'v6.5.0 loaded. Connection Settings available');
     });
 })();

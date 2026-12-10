@@ -223,10 +223,26 @@ All settings are in the SillyTavern Extensions panel under **🧠 Summaryception
 
 ### Summarization Pacing
 
+**Summarize When** picks what starts summarizing:
+
+| Mode | Summarizes when… | …down to |
+|---|---|---|
+| **Every N turns** (default) | you're past your verbatim turns, a batch at a time | Verbatim Assistant Turns |
+| **Cache Maximizer (keep turns)** | the next turn wouldn't fit and SillyTavern would start dropping turns from the prompt | Verbatim Assistant Turns, in one go |
+| **Cache Maximizer (keep tokens)** | same | Verbatim Tokens, in one go |
+| **Token limits** | unsummarized history grows past Verbatim Tokens + Allowed Growth | Verbatim Tokens, in one go |
+
+The Cache Maximizer modes measure the real prompt of each reply with SillyTavern's tokenizer and compare it to your **Context Size minus Response Length** (chat and text completion both), so the trigger follows whatever you set in SillyTavern's connection settings: there's nothing to tune. Because the start of the chat history and the memory block only change when a burst runs, prompt caching keeps working for every turn in between (pair it with a cache-friendly [injection placement](#injection-placement) such as Top of chat history), and SillyTavern never has to trim turns one by one (which breaks the cache every turn). A line under the dropdown shows the last prompt's size against the budget, or the unsummarized history in Token limits mode. The first reply after opening a chat is measured before the Cache Maximizer can act. If the prompt is full even with only your verbatim turns left (a huge character card, lots of World Info, a small context), it warns once instead of summarizing.
+
+A chat that was already overflowing when you switch modes gets the usual catch-up prompt.
+
 | Setting | Default | Description |
 |---|---|---|
+| Summarize When | Every N turns | See above |
+| Verbatim Tokens to Keep | 8,000 | Token modes: recent history kept word-for-word after summarizing (whole turns, at least one; pinned messages don't count) |
+| Allowed Growth Before Summarizing | 4,000 | Token limits mode: how far unsummarized history may grow past Verbatim Tokens before it's summarized back down |
 | Verbatim Assistant Turns to Keep | 10 | Recent assistant turns kept word-for-word |
-| Turns per Summary Batch | 3 | Oldest turns summarized together per trigger |
+| Turns per Summary Batch | 3 | Oldest turns summarized together into one snippet (all modes) |
 | Delay After Reply | Off | Extra wait after a reply before summarizing (up to 5 minutes), e.g. so it runs while you write. Summarizing always waits until SillyTavern has finished generating, including continues, group replies and tool calls; a new reply restarts the wait |
 | Max Snippets per Layer | 20 | Max snippets before promoting to next layer |
 | Snippets per Promotion | 3 | How many snippets merge on promotion |
@@ -258,7 +274,7 @@ The **📍 Injection** section controls where the summary block is placed in the
 **How placement affects attention and prompt caching:**
 
 - **In-chat @ depth 12 (default)** keeps the summary close to the latest turns, where small models reliably use it without it crowding out those turns. The cost is caching: the block moves with every new turn, so the summary and the ~12 messages after it are processed again on most turns. Lower depths re-process fewer messages per turn but sit closer to the model's focus.
-- **Top of chat history** puts the summary before the oldest message still sent, so the prompt stays unchanged between summary updates. This is the best choice for prompt caching (paid APIs, local KV cache). If the context fills up, the oldest messages are dropped first, and this block with them.
+- **Top of chat history** puts the summary before the oldest message still sent, so the prompt stays unchanged between summary updates. This is the best choice for prompt caching (paid APIs, local KV cache). If the context fills up, the oldest messages are dropped first, and this block with them. The Cache Maximizer [pacing modes](#summarization-pacing) summarize before that happens.
 - **Before / After main prompt** keep the summary in the system area, outside the conversation, and are just as cache-friendly. In Text Completion mode they need `{{anchorBefore}}` / `{{anchorAfter}}` in your context template.
 
 In every position, a summary update re-processes the whole chat history, because the oldest turns are hidden at the same moment. Use **Restore Recommended Placement** to return to the default.
@@ -306,7 +322,7 @@ Summaryception can use different backends for summarization, independent of your
 - **Next Turn Summary Input** — The turns the next Layer 0 summary will be fed (`{{story_txt}}`), after regex scripts, with which turns they are, whether they're due yet, and how many messages your regex changed
 - **Snippet Browser** — Browse, edit, regenerate, and delete individual snippets across all layers. Each snippet shows the turns it covers and, for deeper layers, how many snippets it was made from (🌱 marks a seed snippet, ✎ one you edited by hand). Deeper snippets can be expanded into a tree of the snippets they were made from. Every snippet can be regenerated: Layer 0 from its chat messages, deeper ones from the snippets they were made from. Deleting a deeper snippet offers to put those snippets back in the layer below, so nothing drops out of memory. ⚠️ marks a snippet built from turns that have since been deleted or edited; regenerating it rebuilds what changed underneath first
 - **Export/Import** — Save the current chat's memory as JSON. Importing into the same chat restores it. Importing into a different chat (e.g. continuing a story in a fresh chat) offers to carry the snippets over as earlier history: they keep their layers, and the new chat's own messages stay visible and are summarized normally. Importing again replaces previously imported snippets instead of duplicating them; the Snippet Browser labels them *imported*. Exports include each snippet's sources, so imported deeper snippets can still be regenerated
-- **Force Summarize** — Summarize every turn past the verbatim limit now, even while paused
+- **Force Summarize** — Summarize down to your verbatim turns (or verbatim tokens, in the token modes) now, even while paused
 - **Stop** — Abort any running summarization, progress saved
 - **Repair Orphans** — Find assistant messages left hidden without a Summaryception marker (for example after an interrupted run) and, after you confirm, unhide them. Comments and tool-call records are never touched; messages you hid yourself look the same as orphans, so check the list it shows
 - **Pin Messages** — The 📌 button on a message (or `/sc-pin [index]`) keeps it visible forever. A pinned message is still summarized with its neighbours, so memory stays complete, but it stays in the prompt word for word and doesn't count toward your verbatim turns. Unpinning (`/sc-unpin [index]`) hides it again if it's already been summarized
