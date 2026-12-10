@@ -70,7 +70,7 @@ YOUR CHAT (e.g., 1,000 turns)
 
 A **turn** here means one assistant reply together with the user message before it. The verbatim limit and batch size count assistant replies.
 
-**When** the older turns get compressed is up to you. By default (**Cache Maximizer**), Summaryception lets the chat grow until the next turn would no longer fit in your SillyTavern **Context Size**, then compresses everything except the 10 most recent turns in one go. Your prompt stays the same between those moments, so prompt caching keeps working, and nothing ever falls out of the context. If you'd rather keep the prompt small at all times (for example for a small local model with a large context window), choose **Every N turns** or **Token limits** in Summarization Pacing, or lower Context Size.
+**When** the older turns get compressed is up to you. By default (**Cache Maximizer**), Summaryception lets the chat grow until the next turn would no longer fit in your SillyTavern **Context Size**, then compresses everything except the 10 most recent turns in one go. Your prompt stays the same between those moments, so prompt caching keeps working, and nothing ever falls out of the context. If you'd rather keep the prompt small at all times (for example for a small local model with a large context window), choose **Every N turns** or **Token limits** in Summarization Pacing, or lower Context Size (in SillyTavern's AI Response Configuration panel: for Chat Completion that's the preset sidebar).
 
 ### The "Ception" — Recursive Layer Promotion
 
@@ -240,7 +240,7 @@ All settings are in the SillyTavern Extensions panel under **🧠 Summaryception
 
 Installs from before 6.6 keep Every N turns (and their injection placement) until you change it.
 
-The Cache Maximizer modes measure the real prompt of each reply with SillyTavern's tokenizer and compare it to your **Context Size minus Response Length** (chat and text completion both), so the trigger follows whatever you set in SillyTavern's connection settings: there's nothing to tune. Because the start of the chat history and the memory block only change when a burst runs, prompt caching keeps working for every turn in between (pair it with a cache-friendly [injection placement](#injection-placement) such as Top of chat history), and SillyTavern never has to trim turns one by one (which breaks the cache every turn). A line under the dropdown shows the last prompt's size against the budget, or the unsummarized history in Token limits mode. The first reply after opening a chat is measured before the Cache Maximizer can act. If the prompt is full even with only your verbatim turns left (a huge character card, lots of World Info, a small context), it warns once instead of summarizing.
+The Cache Maximizer modes measure the real prompt of each reply with SillyTavern's tokenizer and compare it to your **Context Size minus Response Length** (chat and text completion both), so the trigger follows whatever you set in SillyTavern: there's nothing to tune. Both sliders live in the AI Response Configuration panel (the left sidebar). With Chat Completion they're part of your preset (**Context Size** and **Max Response Length**); with Text Completion they're at the top of the same panel (**Context (tokens)** and **Response (tokens)**). Because the start of the chat history and the memory block only change when a burst runs, prompt caching keeps working for every turn in between (pair it with a cache-friendly [injection placement](#injection-placement) such as Top of chat history), and SillyTavern never has to trim turns one by one (which breaks the cache every turn). A line under the dropdown shows the last prompt's size against the budget, or the unsummarized history in Token limits mode. The first reply after opening a chat is measured before the Cache Maximizer can act. If the prompt is full even with only your verbatim turns left (a huge character card, lots of World Info, a small context), it warns once instead of summarizing.
 
 A chat that was already overflowing when you switch modes gets the usual catch-up prompt.
 
@@ -362,7 +362,7 @@ Restart SillyTavern and enable the extension.
 
 ### That's it
 
-The defaults work out of the box: Summaryception summarizes with your current SillyTavern connection, waits until the context fills, and places the memory where prompt caching keeps working. The only setting it follows is SillyTavern's own **Context Size** (and Response Length) in your connection settings. Everything else is optional tuning.
+The defaults work out of the box: Summaryception summarizes with your current SillyTavern connection, waits until the context fills, and places the memory where prompt caching keeps working. The only setting it follows is SillyTavern's own **Context Size** (and Response Length), set in the AI Response Configuration panel; with Chat Completion that's the preset sidebar. Everything else is optional tuning.
 
 ---
 
