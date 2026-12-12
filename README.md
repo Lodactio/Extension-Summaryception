@@ -33,6 +33,33 @@ The defaults work out of the box: Summaryception summarizes with your current Si
 
 ---
 
+## 📑 Contents
+
+- [The Problem](#-the-problem)
+- [The Solution](#-the-solution)
+- [How It Works](#-how-it-works)
+  - [The "Ception" — Recursive Layer Promotion](#the-ception--recursive-layer-promotion)
+  - [Snippets Remember Their Sources](#snippets-remember-their-sources)
+- [The Math](#-the-math)
+- [Non-Destructive Ghost Mode](#-non-destructive-ghost-mode)
+- [Clean Prompt Isolation](#-clean-prompt-isolation)
+- [Context-Aware Incremental Summaries](#-context-aware-incremental-summaries)
+- [Resilient API Handling](#-resilient-api-handling)
+- [Backlog Detection](#-backlog-detection)
+- [Configuration](#-configuration)
+  - [Summarization Pacing](#summarization-pacing)
+  - [Other Controls](#other-controls)
+  - [Injection Placement](#injection-placement)
+  - [Prompt Presets](#prompt-presets)
+- [Connection Settings](#-connection-settings)
+- [Built-in Tools](#-built-in-tools)
+- [Why This Works Better](#-why-this-works-better)
+- [Community Forks](#community-forks)
+- [Credits](#-credits)
+- [License](#-license)
+
+---
+
 ## ✨ The Problem
 
 Every roleplayer hits the same wall:
