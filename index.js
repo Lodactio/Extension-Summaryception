@@ -1,5 +1,5 @@
 /**
- * Summaryception v6.6.1 — Layered Recursive Summarization for SillyTavern
+ * Summaryception v6.6.2 — Layered Recursive Summarization for SillyTavern
  *
  * NON-DESTRUCTIVE: Uses SillyTavern's native /hide and /unhide commands
  * to exclude summarized messages from LLM context while keeping them
@@ -76,7 +76,9 @@ const TUNING = Object.freeze({
     // ── Token-Aware Pacing (#25) ───────────────────────────────────
     charsPerTokenEstimate:    3.5,      // fallback when SillyTavern's tokenizer isn't available
     tokenCacheMaxEntries:     5000,     // per-text token counts kept before the cache is cleared
-    tokensPerPromptMessage:   3,        // chat-completion overhead per message (role, separators)
+    tokensPerPromptMessage:   3,        // chat-completion overhead per message, only if SillyTavern's own per-message count fails
+    promptCountConcurrency:   16,       // chat-completion messages counted at once through SillyTavern's tokenizer endpoint
+    growthHistoryLength:      5,        // recent turns whose unexplained prompt growth (World Info etc.) sets the extra margin
     recentUserMessages:       3,        // largest of these estimates the next user message
     minUserMessageTokens:     50,       // floor for that estimate
     contextSlackRatio:        0.01,     // headroom kept below the budget for counting differences
@@ -2092,6 +2094,7 @@ let measurePending = null;   // set by GENERATION_STARTED for the user's own gen
 let drainTarget = null;      // { chatId, keep } while summarizing down after a trigger
 let contextFullWarnedFor = null;
 const tokenCache = new Map();
+let promptGrowth = { chatId: null, recent: [] };   // unexplained growth between consecutive prompts, newest last
 
 function currentChatId() {
     try { return SillyTavern.getContext().getCurrentChatId?.() ?? null; } catch { return null; }
@@ -2127,6 +2130,51 @@ async function countTokens(text) {
     if (tokenCache.size > TUNING.tokenCacheMaxEntries) tokenCache.clear();
     tokenCache.set(key, n);
     return n;
+}
+
+/**
+ * Count a chat-completion prompt the way SillyTavern budgets it: each message
+ * ({role, content, name}) through its tokenizer endpoint for the current
+ * model, less the 2 tokens it takes off every non-Claude count (empty
+ * messages count 0, as in SillyTavern). Returns null
+ * when that isn't available, so the caller can fall back to an estimate.
+ */
+async function countChatCompletionPrompt(messages) {
+    const ctx = SillyTavern.getContext();
+    const model = typeof ctx.getTokenizerModel === 'function' ? ctx.getTokenizerModel() : null;
+    if (!model || typeof ctx.getRequestHeaders !== 'function') return null;
+    const url = `/api/tokenizers/openai/count?model=${encodeURIComponent(model)}`;
+    const one = async (msg) => {
+        const content = typeof msg?.content === 'string'
+            ? msg.content
+            : Array.isArray(msg?.content) ? msg.content.map(p => p?.text ?? '').join('\n') : '';
+        const body = { role: String(msg?.role ?? ''), content };
+        if (typeof msg?.name === 'string' && msg.name) body.name = msg.name;
+        if (!content && !body.name) return 0;   // SillyTavern doesn't count empty messages
+        const json = JSON.stringify([body]);
+        const key = `cc:${model}:${json.length}:${hashText(json)}`;
+        if (tokenCache.has(key)) return tokenCache.get(key);
+        // SillyTavern counts each message without the endpoint's padding (2 tokens), except for Claude
+        const padding = model === 'claude' ? 0 : 2;
+        const res = await fetch(url, { method: 'POST', headers: ctx.getRequestHeaders(), body: json });
+        if (!res.ok) throw new Error(`tokenizer HTTP ${res.status}`);
+        const n = Number((await res.json())?.token_count) - padding;
+        if (!Number.isFinite(n)) throw new Error('tokenizer returned no count');
+        if (tokenCache.size > TUNING.tokenCacheMaxEntries) tokenCache.clear();
+        tokenCache.set(key, n);
+        return n;
+    };
+    try {
+        let total = 0;
+        for (let i = 0; i < messages.length; i += TUNING.promptCountConcurrency) {
+            const counts = await Promise.all(messages.slice(i, i + TUNING.promptCountConcurrency).map(one));
+            for (const n of counts) total += n;
+        }
+        return total;
+    } catch (err) {
+        log('Exact prompt count unavailable, estimating:', err?.message || err);
+        return null;
+    }
 }
 
 function messageTokens(m) {
@@ -2187,7 +2235,13 @@ function onGenerationStartedMeasure(type, _params, dryRun) {
     measurePending = type === 'quiet' ? null : { type, chatId: currentChatId() };
 }
 
-async function recordPromptMeasure(text, messageCount) {
+/**
+ * Measure the prompt just built. `count` resolves to its size in tokens.
+ * Also records how much it grew beyond what the previous measurement plus
+ * the new messages explain (World Info, author's note, vector results...),
+ * which predictContext keeps as extra headroom.
+ */
+async function recordPromptMeasure(count) {
     const pending = measurePending;
     measurePending = null;
     if (!pending || pending.chatId !== currentChatId()) return;
@@ -2200,46 +2254,89 @@ async function recordPromptMeasure(text, messageCount) {
         const id = Number(SillyTavern.getContext().chatMetadata?.lastInContextMessageId);
         if (Number.isFinite(id)) promptMeasure.dropped = Math.max(0, nonSystem - (chatLen - id));
     }, 0);
-    promptMeasure = { chatId: pending.chatId, type: pending.type, tokens: 0, chatLen, nonSystem, dropped: 0, stale: false };
+    const prev = promptMeasure;
+    promptMeasure = { chatId: pending.chatId, type: pending.type, tokens: 0, chatLen, nonSystem, dropped: 0, stale: false, counted: false, partialTokens: 0 };
     const measure = promptMeasure;
-    measure.tokens = await countTokens(text) + messageCount * TUNING.tokensPerPromptMessage;
+    measure.ready = (async () => {
+        // A continue's prompt already holds the start of the message being continued.
+        if (measure.type === 'continue' && chat[chatLen - 1] && inPrompt(chat[chatLen - 1])) measure.partialTokens = await messageTokens(chat[chatLen - 1]);
+        measure.tokens = await count();
+        measure.counted = true;
+        await recordPromptGrowth(prev, measure, chat);
+    })().catch(err => {
+        measure.stale = true;   // no usable size: predict nothing rather than predict from 0
+        log('Prompt measurement failed:', err?.message || err);
+    });
+    await measure.ready;
     updateContextReadout();
 }
 
 function onChatCompletionPromptReady(data) {
     if (!measurePending || data?.dryRun || !Array.isArray(data?.chat)) return;
     if (SillyTavern.getContext().mainApi !== ST_CHAT_COMPLETION_API) return;
-    const text = data.chat.map(m => typeof m?.content === 'string'
-        ? m.content
-        : Array.isArray(m?.content) ? m.content.map(p => p?.text ?? '').join('\n') : '').join('\n');
-    recordPromptMeasure(text, data.chat.length);
+    const messages = data.chat.slice();
+    recordPromptMeasure(async () => {
+        const exact = await countChatCompletionPrompt(messages);
+        if (exact !== null) return exact;
+        const text = messages.map(m => typeof m?.content === 'string'
+            ? m.content
+            : Array.isArray(m?.content) ? m.content.map(p => p?.text ?? '').join('\n') : '').join('\n');
+        return await countTokens(text) + messages.length * TUNING.tokensPerPromptMessage;
+    });
 }
 
 function onTextPromptReady(data) {
     if (!measurePending || data?.dryRun || typeof data?.prompt !== 'string') return;
     if (SillyTavern.getContext().mainApi === ST_CHAT_COMPLETION_API) return;   // also fired, with an empty prompt, for chat completion
-    recordPromptMeasure(data.prompt, 0);
+    const prompt = data.prompt;
+    recordPromptMeasure(() => countTokens(prompt));
 }
 
 /**
  * Will the next turn still fit? Last prompt + messages added since + the
  * largest recent user message + 1% slack, against the budget.
  */
+/**
+ * Tokens of the messages that entered the prompt after measurement `m`, up to
+ * `endLen`. A swipe or continue rewrites the last message, so it is counted
+ * again (less what a continue's prompt already held).
+ */
+async function addedSinceMeasure(m, chat, endLen) {
+    const rewritten = m.type === 'swipe' || m.type === 'continue';
+    const from = rewritten ? m.chatLen - 1 : m.chatLen;
+    let added = 0;
+    for (let i = Math.max(0, from); i < endLen && i < chat.length; i++) if (inPrompt(chat[i])) added += await messageTokens(chat[i]);
+    return Math.max(0, added - (m.type === 'continue' ? m.partialTokens : 0));
+}
+
+/** Unexplained growth from `prev` to `measure`, both full sends in the same chat with nothing dropped or summarized between. */
+async function recordPromptGrowth(prev, measure, chat) {
+    if (promptGrowth.chatId !== measure.chatId) promptGrowth = { chatId: measure.chatId, recent: [] };
+    if (!prev || !prev.counted || prev.stale || prev.chatId !== measure.chatId) return;
+    if (measure.type !== 'normal' || prev.dropped > 0 || measure.dropped > 0) return;
+    if (prev.type === 'impersonate' || measure.chatLen <= prev.chatLen - 1) return;
+    const added = await addedSinceMeasure(prev, chat, measure.chatLen);
+    const growth = Math.max(0, measure.tokens - (prev.tokens + added));
+    promptGrowth.recent.push(growth);
+    if (promptGrowth.recent.length > TUNING.growthHistoryLength) promptGrowth.recent.shift();
+    if (growth > 0) log(`Prompt grew ${growth} tokens beyond the new messages (World Info, author's note, ...)`);
+}
+
 async function predictContext(chat) {
     const budget = getPromptBudget();
     const m = promptMeasure;
     if (!budget || !m || m.chatId !== currentChatId() || m.stale) return null;
-    const from = m.type === 'swipe' ? m.chatLen - 1 : m.chatLen;
-    let added = 0;
-    for (let i = Math.max(0, from); i < chat.length; i++) if (inPrompt(chat[i])) added += await messageTokens(chat[i]);
+    if (!m.counted) await m.ready;   // a reply can arrive while its prompt is still being counted
+    const added = await addedSinceMeasure(m, chat, chat.length);
     let userEst = 0, seen = 0;
     for (let i = chat.length - 1; i >= 0 && seen < TUNING.recentUserMessages; i--) {
         if (chat[i]?.is_user && inPrompt(chat[i])) { userEst = Math.max(userEst, await messageTokens(chat[i])); seen++; }
     }
     userEst = Math.max(userEst, TUNING.minUserMessageTokens);
     const slack = Math.ceil(budget.budget * TUNING.contextSlackRatio);
-    const next = m.tokens + added + userEst + slack;
-    return { ...budget, last: m.tokens, next, free: budget.budget - m.tokens, willOverflow: next > budget.budget || m.dropped > 0, dropped: m.dropped };
+    const growth = promptGrowth.chatId === m.chatId && promptGrowth.recent.length ? Math.max(...promptGrowth.recent) : 0;
+    const next = m.tokens + added + userEst + slack + growth;
+    return { ...budget, last: m.tokens, next, growth, free: budget.budget - m.tokens, willOverflow: next > budget.budget || m.dropped > 0, dropped: m.dropped };
 }
 
 /** Summarizing changed the prompt, so the last measurement no longer predicts the next one. */
@@ -2335,9 +2432,11 @@ async function pacingStatus() {
     const m = promptMeasure;
     if (!budget) return 'Context size unknown.';
     if (!m || m.chatId !== currentChatId()) return `Budget ${budget.budget.toLocaleString()} tokens (Context Size ${budget.max.toLocaleString()} − Response ${budget.response.toLocaleString()}) · measured on the next reply`;
+    if (!m.counted) return 'Measuring the last prompt…';
     const pct = Math.round((m.tokens / Math.max(1, budget.budget)) * 100);
+    const growth = promptGrowth.chatId === m.chatId && promptGrowth.recent.length ? Math.max(...promptGrowth.recent) : 0;
     return `Last prompt: ~${m.tokens.toLocaleString()} / ${budget.budget.toLocaleString()} tokens (${pct}%)${m.stale ? ', before the last summary' : ''}`
-        + ` · summarizes when the next turn wouldn't fit${m.dropped ? ` · SillyTavern dropped ${m.dropped} message${m.dropped === 1 ? '' : 's'}` : ''}`;
+        + ` · summarizes when the next turn wouldn't fit${growth > budget.budget * TUNING.contextSlackRatio ? ` (keeping ~${growth.toLocaleString()} free for prompt growth outside the chat)` : ''}${m.dropped ? ` · SillyTavern dropped ${m.dropped} message${m.dropped === 1 ? '' : 's'}` : ''}`;
 }
 
 function updateContextReadout() {
@@ -4563,6 +4662,6 @@ async function fetchProfilesFallback(selectElement, currentValue) {
         snapshotChat();
         updateInjection();
         updateUI();
-        console.log(LOG_PREFIX, 'v6.6.1 loaded. Connection Settings available');
+        console.log(LOG_PREFIX, 'v6.6.2 loaded. Connection Settings available');
     });
 })();
