@@ -221,7 +221,7 @@ This is the core innovation. The summarizer prompt receives:
 | Variable | Contents |
 |---|---|
 | `{{player_name}}` | Your active persona name |
-| `{{context_str}}` | **Everything already recorded** — for new turns, all existing snippets (deepest layer first); for a promotion, the destination layer and every deeper layer |
+| `{{context_str}}` | **Everything already recorded** — for new turns, all existing snippets (deepest layer first); for a promotion, the destination layer and every deeper layer. With **Don't summarize pinned messages** on, new turns also get the pinned messages up to that point, in front |
 | `{{story_txt}}` | The new passage to summarize. Each line starts with the speaker's name (e.g. `Seraphina:`), or `Player:` / `Assistant:` if **Label speakers by name** is off (Prompts section; on for new installs, off for installs updated from before 5.6). Regex extension scripts marked **Alter Outgoing Prompt** are applied to each message first, as in the main prompt; turn off **Apply regex scripts to summarizer input** to send the raw text |
 
 The instruction: *"Summarize only necessary elements to coherently continue the Prior Context. Exclude anything already covered."*
@@ -276,7 +276,7 @@ All settings are in the SillyTavern Extensions panel under **🧠 Summaryception
 | 🔌 **Summarizer Connection** | Connection source and its settings, response length, request timeout |
 | 🔄 **Summarization Pacing** | Summarize When mode, verbatim turns or tokens, batch size, delay after reply, layer settings |
 | 📍 **Injection** | Where the summary goes in the prompt, wrapper template |
-| ✏️ **Prompts** | System prompt, prompt preset and saved custom prompts, user prompt, speaker names, regex scripts, merge prompts by layer, strip patterns |
+| ✏️ **Prompts** | System prompt, prompt preset and saved custom prompts, user prompt, speaker names, regex scripts, pinned messages in summaries, merge prompts by layer, strip patterns |
 | 🧰 **Compatibility & Maintenance** | Disable Message Hiding, Repair Orphans, Reset to Defaults, debug logging |
 
 ### Summarization Pacing
@@ -329,6 +329,7 @@ The **📍 Injection** section controls where the summary block is placed in the
 |---|---|---|
 | Position | Top of chat history | Top of chat history, In-chat @ depth, After main prompt, Before main prompt |
 | Depth | 12 | Messages back from the newest one (in-chat only, 0–100) |
+| Place after pinned messages | Off | Top of chat history only: pinned turns first, then the memory |
 | Role | User | User, System, Assistant (in-chat and top of chat history) |
 | World Info scan | Off | Let lorebook keywords in the summary trigger entries |
 
@@ -337,6 +338,8 @@ The **📍 Injection** section controls where the summary block is placed in the
 - **Top of chat history (default)** puts the summary before the oldest message still sent, so the prompt stays unchanged between summary updates. This is the best choice for prompt caching (paid APIs, local KV cache), and pairs with the default Cache Maximizer pacing. If the context fills up, the oldest messages are dropped first, and this block with them; the Cache Maximizer [pacing modes](#summarization-pacing) summarize before that happens.
 - **In-chat @ depth** (12 by default) keeps the summary close to the latest turns, where small models reliably use it without it crowding out those turns. The cost is caching: the block moves with every new turn, so the summary and the messages after it are processed again on most turns. Lower depths re-process fewer messages per turn but sit closer to the model's focus. Installs from before 6.6 keep this placement.
 - **Before / After main prompt** keep the summary in the system area, outside the conversation, and are just as cache-friendly. In Text Completion mode they need `{{anchorBefore}}` / `{{anchorAfter}}` in your context template.
+- **Place after pinned messages** (with Top of chat history) keeps your pinned turns ahead of the summary: pinned turns, then the memory, then the unsummarized turns. Useful to keep an opening scene word for word before everything that was summarized after it. It is just as cache-friendly, since the memory only moves when more is summarized, and the pinned turns before it stay cached even then. The memory is sent as a narrator message (a system message in Chat Completion, no name prefix in Text Completion), so Role doesn't apply.
+- **`{{summaryception}}` in a message** places the memory exactly there, whatever the position setting says. Type it into any message, for example a pinned one or a `/sys` note: every prompt gets the current memory in its place, while the message itself keeps the macro. A message holding it is never hidden. If several messages hold it, the first one gets the memory. Remove the macro to go back to the chosen position.
 
 In every position, a summary update re-processes the whole chat history, because the oldest turns are hidden at the same moment. Use **Restore Recommended Placement** to return to the default.
 
@@ -387,7 +390,7 @@ Summaryception can use different backends for summarization, independent of your
 - **Force Summarize** — Summarize down to your verbatim turns (or verbatim tokens, in the token modes) now, even while paused
 - **Stop** — Cancel the running request and end a catch-up or burst; progress is saved
 - **Repair Orphans** — Find assistant messages left hidden without a Summaryception marker (for example after an interrupted run) and, after you confirm, unhide them. Comments and tool-call records are never touched; messages you hid yourself look the same as orphans, so check the list it shows
-- **Pin Messages** — The 📌 button on a message (or `/sc-pin [index]`) keeps it visible forever. A pinned message is still summarized with its neighbours, so memory stays complete, but it stays in the prompt word for word and doesn't count toward your verbatim turns. Unpinning (`/sc-unpin [index]`) hides it again if it's already been summarized
+- **Pin Messages** — The 📌 button on a message (or `/sc-pin [index]`) keeps it visible forever. A pinned message is still summarized with its neighbours, so memory stays complete, but it stays in the prompt word for word and doesn't count toward your verbatim turns. To avoid repeating pinned messages in the summaries, turn on **Don't summarize pinned messages** in Prompts: the summarizer then gets them as context, in front of `{{context_str}}`, instead of summarizing them. Unpinning (`/sc-unpin [index]`) hides it again if it's already been summarized
 - **Deleting Messages** — Delete messages normally and Summaryception follows: snippets whose turns are all gone are removed, snippets that lost some of their turns are re-summarized in place, and everything after shifts to match. Deeper snippets built from deleted turns are marked ⚠️ for regenerating. Branching trims memory the same way: deeper snippets that reach past the branch point are taken apart into what they were made from. Snippets merged before 6.3 didn't record their sources, so they show as *older merge, can't be rebuilt*. Inserting messages mid-chat (e.g. `/sendas at=`) is handled too
 - **Editing Messages** — Edit (or swipe) a message that's already been summarized and the snippet covering it is re-summarized; deeper snippets built from it are marked ⚠️. Edits made while Summaryception wasn't watching are caught next time the chat opens. Snippets you've edited by hand are never overwritten automatically: they're marked ⚠️ and left for you to regenerate
 - **Slash Commands** — `/sc-status` (layer status), `/sc-preview` (the block that would be injected), `/sc-clear` (clear this chat's memory and unghost its messages), `/sc-pin` / `/sc-unpin` (pin or unpin a message; defaults to the last one)

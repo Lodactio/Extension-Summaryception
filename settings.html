@@ -73,7 +73,7 @@
                     <hr class="sc-divider" />
 
                     <h4 class="sc-section-title">Next Turn Summary Input</h4>
-                    <small class="sc-hint sc-hint-block">The turns the next Layer 0 summary will be fed (<code>{{story_txt}}</code>), after your regex scripts. Use it to check that your regex is working.</small>
+                    <small class="sc-hint sc-hint-block">The turns the next Layer 0 summary will be fed (<code>\{{story_txt}}</code>), after your regex scripts. Use it to check that your regex is working.</small>
                     <small id="sc_passage_preview_info" class="sc-hint sc-hint-block"></small>
                     <textarea id="sc_passage_preview" class="text_pole sc-textarea sc-preview" rows="6" readonly placeholder="(nothing waiting to be summarized)"></textarea>
                     <div class="sc-button-row">
@@ -403,12 +403,15 @@
                     <div class="sc-note">
                         <span class="fa-solid fa-info-circle"></span>
                         <small>
-                            The default (<b>In-chat, depth 12, User</b>) keeps the summary close to the latest turns, where small
-                            models reliably use it. It costs prompt caching: the block moves with every new turn, so the summary and the
-                            ~12 messages after it are processed again on most turns.
-                            <b>Top of chat history</b> and the main-prompt positions leave the prompt unchanged between summary updates,
-                            which suits large models and paid APIs with prompt caching. In every position, a summary update re-processes
-                            the whole history, because the oldest turns are hidden at the same time.
+                            The default, <b>Top of chat history</b> (like the main-prompt positions), leaves the prompt
+                            unchanged between summary updates, so prompt caching keeps working: the best choice for large
+                            models and paid APIs. <b>In-chat @ depth</b> keeps the summary close to the latest turns, where
+                            small models reliably use it, but the block moves with every new turn, so the summary and the
+                            messages after it are processed again on most turns. In every position, a summary update
+                            re-processes the whole history, because the oldest turns are hidden at the same time.
+                            <br />To place the memory at an exact spot instead, put <code>\{{summaryception}}</code> in a
+                            message (for example a pinned one, or a <code>/sys</code> note): every prompt gets the current
+                            memory there, the message is never hidden, and the position below is ignored while it's in the chat.
                         </small>
                     </div>
 
@@ -427,9 +430,17 @@
                             summaries: the best choice for prompt caching. If the context fills up, the oldest messages are dropped
                             first, and this block with them; the Cache Maximizer pacing modes summarize before that happens.
                             In-chat @ depth keeps the summary near the latest turns but moves it every turn. Main-prompt positions keep the summary out of the
-                            conversation; in Text Completion they need <code>{{anchorBefore}}</code> / <code>{{anchorAfter}}</code>
+                            conversation; in Text Completion they need <code>\{{anchorBefore}}</code> / <code>\{{anchorAfter}}</code>
                             in your context template.
                         </small>
+                    </div>
+
+                    <div id="sc_injection_after_pinned_row" class="sc-row">
+                        <label class="checkbox_label" for="sc_memory_after_pinned">
+                            <input type="checkbox" id="sc_memory_after_pinned" />
+                            <span>Place after pinned messages</span>
+                        </label>
+                        <small class="sc-hint">Pinned turns first, then the memory, then the unsummarized turns, e.g. to keep the opening scene word for word ahead of the summary. Still cache-friendly: the memory only moves when more is summarized. Sent as a system (narrator) message, so Role doesn't apply. Same as above when nothing is pinned.</small>
                     </div>
 
                     <div id="sc_injection_in_chat_options" class="sc-sub-panel">
@@ -445,7 +456,7 @@
                             <input id="sc_injection_depth" type="number" class="text_pole" min="0" max="100" step="1" />
                         </div>
 
-                        <div class="sc-row">
+                        <div id="sc_injection_role_row" class="sc-row">
                             <label for="sc_injection_role">
                                 <span>Role</span>
                                 <small class="sc-hint">Which speaker the block is sent as. Some APIs merge or reject extra system messages mid-chat.</small>
@@ -467,7 +478,7 @@
                     </div>
 
                     <div class="sc-button-row">
-                        <button id="sc_injection_restore" class="menu_button" title="Top of chat history, User, no World Info scan">
+                        <button id="sc_injection_restore" class="menu_button" title="Top of chat history, User, not after pinned messages, no World Info scan">
                             <i class="fa-solid fa-arrow-rotate-left"></i> Restore Recommended Placement
                         </button>
                     </div>
@@ -477,7 +488,7 @@
                     <div class="sc-row">
                         <label for="sc_injection_template">
                             <span>Injection Wrapper Template</span>
-                            <small class="sc-hint">Wraps the assembled block. Use <code>{{summary}}</code> for the combined text.</small>
+                            <small class="sc-hint">Wraps the assembled block. Use <code>\{{summary}}</code> for the combined text.</small>
                         </label>
                         <textarea id="sc_injection_template" class="text_pole sc-textarea" rows="3"></textarea>
                     </div>
@@ -557,7 +568,7 @@
                         <label for="sc_summarizer_user_prompt">
                             <span>User Prompt (Turn → Snippet & Layer Promotion)</span>
                             <small class="sc-hint">
-                                Variables: <code>{{player_name}}</code> <code>{{context_str}}</code> (snippets already recorded) <code>{{story_txt}}</code> (passage to summarize)
+                                Variables: <code>\{{player_name}}</code> <code>\{{context_str}}</code> (snippets already recorded) <code>\{{story_txt}}</code> (passage to summarize)
                             </small>
                         </label>
                         <textarea id="sc_summarizer_user_prompt" class="text_pole sc-textarea sc-textarea-tall" rows="10"></textarea>
@@ -568,7 +579,7 @@
                             <input type="checkbox" id="sc_use_speaker_names" />
                             <span>Label speakers by name</span>
                         </label>
-                        <small class="sc-hint">Lines in <code>{{story_txt}}</code> start with the character or persona name (e.g. <code>Seraphina:</code>). Turn off for generic <code>Player:</code> / <code>Assistant:</code> labels. On by default for new installs; off for installs updated from before 5.6, to keep their previous behaviour.</small>
+                        <small class="sc-hint">Lines in <code>\{{story_txt}}</code> start with the character or persona name (e.g. <code>Seraphina:</code>). Turn off for generic <code>Player:</code> / <code>Assistant:</code> labels. On by default for new installs; off for installs updated from before 5.6, to keep their previous behaviour.</small>
                     </div>
 
                     <div class="sc-row">
@@ -579,6 +590,14 @@
                         <small class="sc-hint">Runs your Regex extension scripts marked <b>Alter Outgoing Prompt</b> on the turns sent to the summarizer, the same way SillyTavern does for the main prompt (min/max depth included). Check the result in Memory → Next Turn Summary Input.</small>
                     </div>
 
+                    <div class="sc-row">
+                        <label class="checkbox_label" for="sc_skip_pinned">
+                            <input type="checkbox" id="sc_skip_pinned" />
+                            <span>Don't summarize pinned messages</span>
+                        </label>
+                        <small class="sc-hint">Pinned messages stay in the prompt word for word, so leave them out of the summaries instead of repeating them. The summarizer still sees them, in front of <code>\{{context_str}}</code>, so later summaries make sense. Off: pinned messages are summarized with their neighbours, so the memory stays complete if you unpin them later.</small>
+                    </div>
+
                     <hr class="sc-divider" />
 
                     <h4 class="sc-section-title">Merge Prompts by Layer</h4>
@@ -586,7 +605,7 @@
                     <div class="sc-row">
                         <label for="sc_layer_prompt_layer">
                             <span>Prompt for merging into a deeper layer</span>
-                            <small class="sc-hint">When snippets are merged into the next layer down, use a different prompt, e.g. to keep deeper layers to major events only. Same variables as the User Prompt; <code>{{story_txt}}</code> is the snippets being merged. Leave empty to use the User Prompt.</small>
+                            <small class="sc-hint">When snippets are merged into the next layer down, use a different prompt, e.g. to keep deeper layers to major events only. Same variables as the User Prompt; <code>\{{story_txt}}</code> is the snippets being merged. Leave empty to use the User Prompt.</small>
                         </label>
                         <select id="sc_layer_prompt_layer" class="text_pole"></select>
                         <textarea id="sc_layer_prompt" class="text_pole sc-textarea" rows="6" placeholder="(empty: use the User Prompt)"></textarea>
