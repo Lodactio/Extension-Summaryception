@@ -1,5 +1,5 @@
 /**
- * Summaryception v6.6.2 — Layered Recursive Summarization for SillyTavern
+ * Summaryception v6.7.0 — Layered Recursive Summarization for SillyTavern
  *
  * NON-DESTRUCTIVE: Uses SillyTavern's native /hide and /unhide commands
  * to exclude summarized messages from LLM context while keeping them
@@ -44,6 +44,13 @@ const LABEL_ASSISTANT = 'Assistant';
 const BATCH_EMPTY_SKIP = 'EMPTY_SKIP';  // summarizeOneBatchFromTurns: nothing to summarize, not a failure
 const ABORTED_BY_USER = 'Aborted by user';
 const ST_CHAT_COMPLETION_API = 'openai';  // SillyTavern's main_api value for Chat Completion
+// Typed into a chat message, this places the memory block there instead of the
+// chosen position. Deliberately not registered as a SillyTavern macro: unknown
+// macros are left as typed, so the message keeps it and each prompt gets the
+// current memory (a registered macro would be baked in when the message is sent).
+const MEMORY_MACRO = '{{summaryception}}';
+const MEMORY_MACRO_RE = /\{\{\s*summaryception\s*\}\}/i;
+const MEMORY_MACRO_RE_ALL = /\{\{\s*summaryception\s*\}\}/gi;
 
 /** Summarize When modes (#25). */
 const TRIGGER = Object.freeze({
@@ -191,6 +198,8 @@ const defaultSettings = Object.freeze({
     injectionDepth: 12,             // in-chat only: messages back from the newest one
     injectionRole: 'user',          // in-chat and chat_top: 'system' | 'user' | 'assistant'
     injectionScan: false,           // let World Info scan the summary text for keywords
+    memoryAfterPinned: false,       // chat_top only: memory goes after pinned messages, right before the unsummarized turns
+    skipPinnedInSummaries: false,   // leave pinned messages out of summaries; the summarizer sees them as context instead
 
     stripPatterns: [
         '<|channel>thought',
@@ -935,7 +944,7 @@ function rangeFingerprint(chat, a, b) {
     for (let i = a; i <= b; i++) {
         const m = chat?.[i];
         if (!m) { parts.push('∅'); continue; }
-        parts.push(`${m.is_user ? 1 : 0}|${m.name ?? ''}|${m.mes ?? ''}`);
+        parts.push(`${m.is_user ? 1 : 0}|${m.name ?? ''}|${stripMemoryMacro(m.mes)}`);   // the macro isn't story text
     }
     return hashText(parts.join('\u241E'));
 }
@@ -1115,8 +1124,22 @@ async function importMemory(data) {
 
 // ─── Assistant Turn Utilities ────────────────────────────────────────
 
+/** Pinned with the 📌 button, or holding {{summaryception}} (that message must stay in the prompt too). */
 function isPinned(m) {
-    return m?.extra?.sc_pinned === true;
+    return m?.extra?.sc_pinned === true || hasMemoryMacro(m);
+}
+
+function hasMemoryMacro(m) {
+    return typeof m?.mes === 'string' && MEMORY_MACRO_RE.test(m.mes);
+}
+
+function stripMemoryMacro(text) {
+    return String(text ?? '').replace(MEMORY_MACRO_RE_ALL, '');
+}
+
+/** A message the user can see in the prompt holds {{summaryception}}: the memory goes there. */
+function memoryMacroInChat(chat) {
+    return Array.isArray(chat) && chat.some(m => m && !m.is_system && hasMemoryMacro(m));
 }
 
 /**
@@ -1160,9 +1183,16 @@ function getVisibleAssistantTurns(chat) {
  * Skips messages that are hidden (by user or system) UNLESS they were
  * hidden by Summaryception (sc_ghosted). Also skips empty messages.
  */
-function buildPassageFromRange(chat, startIdx, endIdx, stats = null) {
+/**
+ * The summarizer's view of chat[startIdx..endIdx], one "Speaker: text" line a
+ * message. `pick` 'pinned' returns only pinned messages (their context, when
+ * Don't Summarize Pinned Messages is on); otherwise pinned ones are left out
+ * when that option is on.
+ */
+function buildPassageFromRange(chat, startIdx, endIdx, stats = null, pick = 'summary') {
     const lines = [];
     const s = getSettings();
+    const skipPinned = !!s.skipPinnedInSummaries;
     const useNames = s.useSpeakerNames !== false;
     const useRegex = s.applyRegexToPassage !== false && !!regexEngine;
     for (let i = startIdx; i <= endIdx; i++) {
@@ -1175,6 +1205,7 @@ function buildPassageFromRange(chat, startIdx, endIdx, stats = null) {
         // A message hidden by us will have sc_ghosted = true
         const isUserHidden = (m.is_system || m.is_hidden) && !m.extra?.sc_ghosted;
         if (isUserHidden) continue;
+        if (pick === 'pinned' ? !isPinned(m) : (skipPinned && isPinned(m))) continue;
 
         // Label speakers with their real names so the summarizer attributes
         // dialogue to the right person instead of collapsing everyone into
@@ -1184,7 +1215,7 @@ function buildPassageFromRange(chat, startIdx, endIdx, stats = null) {
             ? (m.is_user ? (m.name || getPlayerName()) : (m.name || LABEL_ASSISTANT))
             : (m.is_user ? LABEL_PLAYER : LABEL_ASSISTANT);
 
-        let text = m.mes;
+        let text = stripMemoryMacro(m.mes);
         if (useRegex) {
             // Same call SillyTavern makes when it builds the main prompt (#27):
             // only "Alter Outgoing Prompt" scripts run, with min/max depth honoured.
@@ -1199,7 +1230,7 @@ function buildPassageFromRange(chat, startIdx, endIdx, stats = null) {
         }
         if (stats) {
             stats.messages++;
-            if (text !== m.mes) stats.changed++;
+            if (text !== stripMemoryMacro(m.mes)) stats.changed++;
         }
         if (!text || !text.trim()) continue;
 
@@ -1265,6 +1296,18 @@ function updatePassagePreview() {
  * @param {number} downToLayer - Include this layer and all layers above it
  * @returns {string} - Combined context string, or EMPTY_CONTEXT
  */
+/**
+ * With Don't Summarize Pinned Messages on, the summarizer still needs to know
+ * what the pinned messages up to endIdx say, or the first summaries would
+ * start with no setup at all: they go in front of {{context_str}}.
+ */
+function withPinnedContext(contextStr, chat, endIdx) {
+    if (!getSettings().skipPinnedInSummaries) return contextStr;
+    const pinned = buildPassageFromRange(chat, 0, endIdx, null, 'pinned');
+    if (!pinned.trim()) return contextStr;
+    return `Pinned messages (kept word for word in the story; don't summarize them again):\n${pinned}\n\n${contextStr || EMPTY_CONTEXT}`;
+}
+
 function buildFullContext(downToLayer = 0) {
     const store = getChatStore();
     const parts = [];
@@ -1441,13 +1484,7 @@ async function setMessagePinned(idx, pinned) {
 
     if (pinned) {
         m.extra.sc_pinned = true;
-        if (m.extra.sc_ghosted) {
-            delete m.extra.sc_ghosted;
-            store.ghostedIndices = store.ghostedIndices.filter(i => i !== idx);
-            if (!getSettings().disableGhosting) {
-                await SillyTavern.getContext().executeSlashCommandsWithOptions(`/unhide ${idx}`, { showOutput: false });
-            }
-        }
+        await unghostMessage(idx);
     } else {
         delete m.extra.sc_pinned;
         // Already covered by a snippet → hide it like its neighbours.
@@ -1468,15 +1505,45 @@ async function setMessagePinned(idx, pinned) {
     updateUI();
 }
 
+/** Show a message we hid again (it was pinned, or now holds {{summaryception}}). */
+async function unghostMessage(idx) {
+    const m = SillyTavern.getContext().chat?.[idx];
+    if (!m?.extra?.sc_ghosted) return false;
+    const store = getChatStore();
+    delete m.extra.sc_ghosted;
+    store.ghostedIndices = store.ghostedIndices.filter(i => i !== idx);
+    if (!getSettings().disableGhosting) {
+        await SillyTavern.getContext().executeSlashCommandsWithOptions(`/unhide ${idx}`, { showOutput: false });
+    }
+    return true;
+}
+
+/** A message edited to hold {{summaryception}} after we hid it: show it again so the memory can go there. */
+async function unghostMacroMessages() {
+    const { chat } = SillyTavern.getContext();
+    let changed = 0;
+    for (let i = 0; i < (chat?.length ?? 0); i++) {
+        if (chat[i]?.extra?.sc_ghosted && hasMemoryMacro(chat[i]) && await unghostMessage(i)) changed++;
+    }
+    if (changed) {
+        await saveChatStore();
+        log(`Showed ${changed} hidden message(s) holding ${MEMORY_MACRO}`);
+    }
+    return changed;
+}
+
 function refreshPinButtons() {
     const { chat } = SillyTavern.getContext();
     $('#chat .mes').each(function () {
         const idx = Number($(this).attr('mesid'));
         const pinned = isPinned(chat?.[idx]);
+        const macro = hasMemoryMacro(chat?.[idx]);
         $(this).toggleClass('sc-pinned', pinned);
         $(this).find('.sc-pin-button')
             .toggleClass('sc-pin-active', pinned)
-            .attr('title', pinned ? 'Unpin (Summaryception may hide it once summarized)' : 'Pin: Summaryception never hides this message');
+            .attr('title', macro
+                ? `Holds ${MEMORY_MACRO}: the memory goes here, and the message always stays in the prompt`
+                : pinned ? 'Unpin (Summaryception may hide it once summarized)' : 'Pin: Summaryception never hides this message');
     });
 }
 
@@ -1496,6 +1563,10 @@ function installPinButton() {
         const idx = Number($(this).closest('.mes').attr('mesid'));
         const { chat } = SillyTavern.getContext();
         if (!chat[idx]) return;
+        if (hasMemoryMacro(chat[idx])) {
+            toastr.info(`This message holds ${MEMORY_MACRO}, so it always stays in the prompt with the memory in it. Remove the macro to unpin it.`, TOAST_TITLE, { timeOut: TUNING.toastMedium });
+            return;
+        }
         const pinned = !isPinned(chat[idx]);
         await setMessagePinned(idx, pinned);
         toastr.info(pinned ? 'Pinned — this message will stay visible.' : 'Unpinned.', TOAST_TITLE, { timeOut: TUNING.toastShort });
@@ -1674,6 +1745,11 @@ async function checkLeafFingerprints() {
 async function onMessageEdited() {
     if (!getSettings().enabled) return;
     try {
+        if (await unghostMacroMessages()) {
+            try { await SillyTavern.getContext().saveChat?.(); } catch (e) { log('Could not save chat:', e); }
+        }
+        refreshPinButtons();
+        updateInjection();
         const r = await checkLeafFingerprints();
         if (!r || (!r.changed && !r.deeperChanged)) return;
         deletionTally = deletionTally || { removed: 0, deep: 0, deeperChanged: 0, edited: 0, keptEdited: 0 };
@@ -1769,7 +1845,7 @@ async function resummarizeSnippet(sn, chat, store) {
         await saveChatStore();
         return true;
     }
-    const contextStr = regenerationContext(store, 0, sn);
+    const contextStr = withPinnedContext(regenerationContext(store, 0, sn), chat, rangeEnd);
 
     isSummarizing = true;
     try {
@@ -2591,7 +2667,7 @@ async function summarizeOneBatch(visibleTurns, { silent = false, maxTurns = Infi
             return true; // Return true so it doesn't think the cycle crashed
         }
 
-        const contextStr = buildFullContext(0);
+        const contextStr = withPinnedContext(buildFullContext(0), chat, endIdx);
 
         if (!silent) routineToast('info', `Summarizing ${batch.length} turn${batch.length > 1 ? 's' : ''}…`, TOAST_TITLE, {
             timeOut: TUNING.toastMedium,
@@ -2715,7 +2791,7 @@ async function summarizeOneBatchFromTurns(visibleTurns, maxTurns = Infinity) {
         }
 
         trace('  About to call buildFullContext...');
-        const contextStr = buildFullContext(0);
+        const contextStr = withPinnedContext(buildFullContext(0), chat, endIdx);
         trace('  buildFullContext returned, length:', contextStr?.length ?? 'UNDEFINED');
 
         trace('  About to call callSummarizer...');
@@ -3106,14 +3182,19 @@ function updateInjection() {
             return;
         }
 
-        const summaryBlock = assembleSummaryBlock() || '';
-        if (summaryBlock === _lastInjected && placementKey === _lastPlacementKey) return;
+        // In a message instead (the interceptor puts it there): leave the regular slot empty.
+        const inMessage = memoryPlacedInMessage();
+        const summaryBlock = inMessage ? '' : (assembleSummaryBlock() || '');
+        const key = `${placementKey}|${inMessage || ''}`;
+        if (summaryBlock === _lastInjected && key === _lastPlacementKey) return;
 
         setExtensionPrompt(MODULE_NAME, summaryBlock, position, depth, scan, role);
         _lastInjected = summaryBlock;
-        _lastPlacementKey = placementKey;
+        _lastPlacementKey = key;
 
-        log(`Injection updated: ${summaryBlock.length} chars (position=${s.injectionPosition}, depth=${depth}, role=${s.injectionRole}, scan=${scan})`);
+        log(inMessage
+            ? `Injection: memory placed ${inMessage === 'macro' ? `at ${MEMORY_MACRO} in the chat` : 'after pinned messages'}`
+            : `Injection updated: ${summaryBlock.length} chars (position=${s.injectionPosition}, depth=${depth}, role=${s.injectionRole}, scan=${scan})`);
     } catch (e) {
         log('updateInjection error:', e);
     }
@@ -3122,26 +3203,107 @@ function updateInjection() {
 // ─── Generation Interceptor ──────────────────────────────────────────
 
 /**
+ * Whether the memory goes into a chat message rather than SillyTavern's
+ * injection slot: 'macro' when a visible message holds {{summaryception}},
+ * 'afterPinned' for Top of chat history with Place After Pinned Messages,
+ * else null.
+ */
+function memoryPlacedInMessage() {
+    const s = getSettings();
+    if (!s.enabled) return null;
+    if (memoryMacroInChat(SillyTavern.getContext().chat)) return 'macro';
+    if (s.injectionPosition === 'chat_top' && s.memoryAfterPinned) return 'afterPinned';
+    return null;
+}
+
+/**
+ * Map each prompt message (SillyTavern's shallow copies, in chat order, some
+ * left out) back to its index in the chat, by speaker and send time.
+ */
+function promptIndices(promptChat, chat) {
+    const out = [];
+    let j = 0;
+    for (const p of promptChat) {
+        while (j < chat.length && !(chat[j].send_date === p.send_date && !!chat[j].is_user === !!p.is_user && chat[j].name === p.name)) j++;
+        out.push(j < chat.length ? j++ : -1);
+    }
+    return out;
+}
+
+/** Fill {{summaryception}} in the first prompt message holding it; drop it from any others. */
+function fillMemoryMacro(promptChat, block) {
+    let placed = false;
+    for (let i = 0; i < promptChat.length; i++) {
+        const m = promptChat[i];
+        if (!hasMemoryMacro(m)) continue;
+        const text = placed ? stripMemoryMacro(m.mes) : m.mes.replace(MEMORY_MACRO_RE, () => block.trim()).replace(MEMORY_MACRO_RE_ALL, '');
+        placed = true;
+        if (text.trim()) promptChat[i] = { ...m, mes: text };
+        else { promptChat.splice(i, 1); i--; }   // the macro alone, and no memory yet
+    }
+}
+
+/**
+ * Put the memory right before the first unsummarized message, i.e. after the
+ * summarized range's pinned messages: pinned turns, then the summary of what
+ * surrounded them, then the recent turns. Its place only moves when more is
+ * summarized, so prompt caching keeps working. Sent as a narrator message
+ * (a system message in Chat Completion, no name prefix in Text Completion).
+ */
+function insertMemoryAfterPinned(promptChat, block) {
+    const { chat } = SillyTavern.getContext();
+    const upTo = getChatStore().summarizedUpTo;
+    if (!block || upTo < 0 || !promptChat.length) return;
+    const idx = promptIndices(promptChat, chat);
+    let at = idx.findIndex(i => i > upTo);
+    if (at < 0) at = promptChat.length;
+    at = Math.min(at, promptChat.length - 1);   // never last: a Continue would continue it
+    promptChat.splice(Math.max(0, at), 0, {
+        name: TOAST_TITLE,
+        is_user: false,
+        is_system: false,
+        send_date: '',
+        mes: block.trim(),
+        extra: { type: 'narrator', sc_memory: true },
+    });
+}
+
+/**
  * Registered in manifest.json as `generate_interceptor`. SillyTavern calls it with
  * the chat array it is about to build the prompt from (shallow copies; hidden
- * messages already removed). With Disable Message Hiding on, summarized messages
- * are not hidden, so drop them here: the summary block already stands in for them.
- * Removing entries from this array does not change the chat itself.
+ * messages already removed), for real generations only, not dry runs. With
+ * Disable Message Hiding on, summarized messages are not hidden, so drop them
+ * here: the summary block already stands in for them. It also places the
+ * memory in a message ({{summaryception}}, or after pinned messages).
+ * Changing this array does not change the chat itself.
  *
  * @param {object[]} chat - Messages for this generation; modified in place
  */
 globalThis.summaryceptionGenerateInterceptor = function (chat) {
     const s = getSettings();
-    if (!s.enabled || !s.disableGhosting) return;
+    if (!s.enabled) return;
 
-    let removed = 0;
-    for (let i = chat.length - 1; i >= 0; i--) {
-        if (chat[i]?.extra?.sc_ghosted) {
-            chat.splice(i, 1);
-            removed++;
+    if (s.disableGhosting) {
+        let removed = 0;
+        for (let i = chat.length - 1; i >= 0; i--) {
+            if (chat[i]?.extra?.sc_ghosted) {
+                chat.splice(i, 1);
+                removed++;
+            }
         }
+        if (removed > 0) log(`Interceptor: left ${removed} summarized messages out of the prompt (hiding disabled)`);
     }
-    if (removed > 0) log(`Interceptor: left ${removed} summarized messages out of the prompt (hiding disabled)`);
+
+    try {
+        const where = memoryPlacedInMessage();
+        if (!where) return;
+        updateInjection();   // keep the regular slot empty for this generation
+        const block = assembleSummaryBlock() || '';
+        if (where === 'macro') fillMemoryMacro(chat, block);
+        else insertMemoryAfterPinned(chat, block);
+    } catch (e) {
+        log('Interceptor: placing the memory failed:', e);
+    }
 };
 
 // ─── Event Handlers ──────────────────────────────────────────────────
@@ -3374,6 +3536,8 @@ function updateUI() {
         $('#sc_injection_depth').val(s.injectionDepth);
         $('#sc_injection_role').val(s.injectionRole);
         $('#sc_injection_scan').prop('checked', s.injectionScan);
+        $('#sc_memory_after_pinned').prop('checked', !!s.memoryAfterPinned);
+        $('#sc_skip_pinned').prop('checked', !!s.skipPinnedInSummaries);
         updateInjectionPlacementUI();
         updateTraceAvailability();
         $('#sc_strip_patterns').val((s.stripPatterns || []).join('\n'));
@@ -3889,12 +4053,26 @@ function bindUIEvents() {
         updateInjection();
     });
 
+    $(document).on('change', '#sc_memory_after_pinned', function () {
+        getSettings().memoryAfterPinned = $(this).prop('checked');
+        saveSettings();
+        updateInjectionPlacementUI();
+        updateInjection();
+    });
+
+    $(document).on('change', '#sc_skip_pinned', function () {
+        getSettings().skipPinnedInSummaries = $(this).prop('checked');
+        saveSettings();
+        updatePassagePreview();
+    });
+
     $(document).on('click', '#sc_injection_restore', function () {
         const s = getSettings();
         s.injectionPosition = defaultSettings.injectionPosition;
         s.injectionDepth = defaultSettings.injectionDepth;
         s.injectionRole = defaultSettings.injectionRole;
         s.injectionScan = defaultSettings.injectionScan;
+        s.memoryAfterPinned = defaultSettings.memoryAfterPinned;
         saveSettings();
         updateInjection();
         updateUI();
@@ -4318,6 +4496,8 @@ function bindUIEvents() {
         s.injectionDepth = defaultSettings.injectionDepth;
         s.injectionRole = defaultSettings.injectionRole;
         s.injectionScan = defaultSettings.injectionScan;
+        s.memoryAfterPinned = defaultSettings.memoryAfterPinned;
+        s.skipPinnedInSummaries = defaultSettings.skipPinnedInSummaries;
 
         s.stripPatterns = [...defaultSettings.stripPatterns];
         s.summarizerResponseLength = defaultSettings.summarizerResponseLength;
@@ -4473,9 +4653,12 @@ function updateConnectionSubPanels(source) {
 
 function updateInjectionPlacementUI() {
     const position = $('#sc_injection_position').val();
-    // Role applies to both chat-history positions; depth only to in-chat.
-    $('#sc_injection_in_chat_options').toggle(position === 'in_chat' || position === 'chat_top');
+    const afterPinned = position === 'chat_top' && $('#sc_memory_after_pinned').prop('checked');
+    // Role applies to both chat-history positions (not after pinned: that's a narrator message); depth only to in-chat.
+    $('#sc_injection_after_pinned_row').toggle(position === 'chat_top');
+    $('#sc_injection_in_chat_options').toggle(position === 'in_chat' || (position === 'chat_top' && !afterPinned));
     $('#sc_injection_depth_row').toggle(position === 'in_chat');
+    $('#sc_injection_role_row').toggle(!afterPinned);
 }
 
 function updateTraceAvailability() {
@@ -4662,6 +4845,6 @@ async function fetchProfilesFallback(selectElement, currentValue) {
         snapshotChat();
         updateInjection();
         updateUI();
-        console.log(LOG_PREFIX, 'v6.6.2 loaded. Connection Settings available');
+        console.log(LOG_PREFIX, 'v6.7.0 loaded. Connection Settings available');
     });
 })();
